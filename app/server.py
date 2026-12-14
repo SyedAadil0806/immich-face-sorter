@@ -197,10 +197,17 @@ def push_undo(entry):
 
 # ---------- actions ----------
 def act_hide(ids, hidden=True, log=True):
-    api("PUT", "/people", {"people": [{"id": i, "isHidden": hidden} for i in ids]})
-    PEOPLE.set_hidden(ids, hidden)
+    """Hide/unhide in chunks; returns the ids Immich actually changed (it answers 200 with success per person)."""
+    done = []
+    for n in range(0, len(ids), 200):
+        res = api("PUT", "/people", {"people": [{"id": i, "isHidden": hidden} for i in ids[n:n + 200]]}) or []
+        done += [r["id"] for r in res if r.get("success")]
+    if not done:
+        raise RuntimeError(f"Immich did not {'hide' if hidden else 'unhide'} anyone")
+    PEOPLE.set_hidden(done, hidden)
     if log:
-        push_undo({"type": "hide" if hidden else "unhide", "ids": ids})
+        push_undo({"type": "hide" if hidden else "unhide", "ids": done})
+    return done
 
 
 def act_name(pid, name, birth=None):
@@ -407,11 +414,7 @@ class H(BaseHTTPRequestHandler):
                 ids = [p["id"] for p in queue(1) if PEOPLE.counts.get(p["id"], 0) < int(b.get("below", 3))]
                 if not ids:                               # nothing to hide: don't add an empty undo step
                     return self.send(200, {"ok": True, "hidden": 0})
-                for n in range(0, len(ids), 200):
-                    api("PUT", "/people", {"people": [{"id": i, "isHidden": True} for i in ids[n:n + 200]]})
-                PEOPLE.set_hidden(ids, True)
-                push_undo({"type": "hide", "ids": ids})
-                return self.send(200, {"ok": True, "hidden": len(ids)})
+                return self.send(200, {"ok": True, "hidden": len(act_hide(ids, True))})
             elif u.path == "/api/undo":
                 return self.send(200, undo())
             elif u.path == "/api/refresh":

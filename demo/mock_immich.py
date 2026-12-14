@@ -112,10 +112,12 @@ class Handler(BaseHTTPRequestHandler):
             pid = new_person(self.body().get("name", ""))
             return self.send(201, pub(people[pid]))
         if method == "PUT" and path == "/api/people":
+            res = []
             for x in self.body()["people"]:
                 if x["id"] in people:
                     people[x["id"]]["isHidden"] = x.get("isHidden", people[x["id"]]["isHidden"])
-            return self.send(200, [])
+                res.append({"id": x["id"], "success": x["id"] in people} | ({} if x["id"] in people else {"error": "unknown"}))
+            return self.send(200, res)
         if m:
             pid, sub = m.group(1), m.group(2)
             if pid not in people:
