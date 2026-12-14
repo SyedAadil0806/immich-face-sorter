@@ -293,7 +293,7 @@ $('#yesBtn').onclick = () => decide('yes');
 $('#skipBtn').onclick = () => decide('skip');
 $('#undoBtn').onclick = async () => {
   if (busy) return; busy = true;
-  try { const r = await api('/api/undo', {}); toast(r.undone ? '↩️ Undone' : 'Nothing to undo'); } catch (e) { toast('⚠️ ' + e.message); }
+  try { const r = await api('/api/undo', {}); toast(!r.undone ? 'Nothing to undo' : r.failed ? `↩️ Undone, but ${r.failed} face${r.failed === 1 ? '' : 's'} could not be moved back` : '↩️ Undone'); } catch (e) { toast('⚠️ ' + e.message); }
   busy = false; await load(); if (document.querySelector('.tab.on').dataset.tab === 'rejected') showRejected();
 };
 $('#menuBtn').onclick = () => $('#menuSheet').classList.add('open');

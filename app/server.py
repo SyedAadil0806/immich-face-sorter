@@ -116,21 +116,24 @@ def queue(min_count=1):
 
 
 def faces_of(person_id, limit):
-    """Faces (with boxes) of one person, newest photos first – used for the sample strip and to undo merges."""
-    out, page = [], 1
-    while len(out) < limit:
-        r = api("POST", "/search/metadata", {"personIds": [person_id], "withPeople": True, "size": min(250, max(limit, 6)), "page": page})
-        a = r["assets"]
-        for asset in a["items"]:
-            for p in asset.get("people") or []:
-                if p["id"] == person_id:
-                    for f in p.get("faces", []):
-                        out.append({"faceId": f["id"], "assetId": asset["id"], "w": f["imageWidth"], "h": f["imageHeight"],
-                                    "x1": f["boundingBoxX1"], "y1": f["boundingBoxY1"], "x2": f["boundingBoxX2"], "y2": f["boundingBoxY2"]})
+    """Faces (with boxes) of one person in up to `limit` photos, newest first – used for the sample strip and to undo merges.
+
+    Immich v3 search results list the people in a photo but not their faces, so the search only finds the photos;
+    the face ids and boxes come from GET /faces?id=<asset id>."""
+    assets, page = [], 1
+    while len(assets) < limit:
+        a = api("POST", "/search/metadata", {"personIds": [person_id], "size": min(250, max(limit, 6)), "page": page})["assets"]
+        assets += [x["id"] for x in a["items"]]
         if not a.get("nextPage"):
             break
         page = int(a["nextPage"])
-    return out[:limit]
+
+    def boxes(asset_id):
+        return [{"faceId": f["id"], "assetId": asset_id, "w": f["imageWidth"], "h": f["imageHeight"],
+                 "x1": f["boundingBoxX1"], "y1": f["boundingBoxY1"], "x2": f["boundingBoxX2"], "y2": f["boundingBoxY2"]}
+                for f in api("GET", f"/faces?id={asset_id}") if (f.get("person") or {}).get("id") == person_id]
+    with ThreadPoolExecutor(8) as ex:
+        return [f for fs in ex.map(boxes, assets[:limit]) for f in fs]
 
 
 def push_undo(entry):
@@ -163,7 +166,10 @@ def act_name(pid, name, birth=None):
 def act_merge(src, target):
     faces = [f["faceId"] for f in faces_of(src, 100000)]          # remember exactly which faces move
     srcp = PEOPLE.people.get(src, {})
-    api("POST", f"/people/{target}/merge", {"ids": [src]})
+    res = api("POST", f"/people/{target}/merge", {"ids": [src]}) or []
+    r = next((x for x in res if x.get("id") == src), {})
+    if not r.get("success"):                                      # Immich answers 200 even when a merge fails
+        raise RuntimeError(f"Immich could not merge these people ({r.get('error') or 'no result'})")
     push_undo({"type": "merge", "src": src, "target": target, "faces": faces, "srcName": srcp.get("name", ""),
                "srcCount": PEOPLE.counts.get(src, 0)})
     PEOPLE.people.pop(src, None); PEOPLE.counts.pop(src, None)
@@ -194,15 +200,16 @@ def undo():
         return {"undone": "name", "ids": [e["id"]]}
     if t == "merge":                                             # split the merged faces back into a new person
         new = api("POST", "/people", {"name": e.get("srcName", "")})
-        def move(fid):
+        def move(fid):                                           # PUT /faces/{person id} {"id": face id}
             try:
-                api("PUT", f"/faces/{fid}", {"id": new["id"]})
+                api("PUT", f"/faces/{new['id']}", {"id": fid})
+                return True
             except Exception:
-                pass
+                return False
         with ThreadPoolExecutor(6) as ex:
-            list(ex.map(move, e["faces"]))
+            moved = sum(ex.map(move, e["faces"]))
         PEOPLE.recount(new["id"], e["target"])
-        return {"undone": "merge", "ids": [new["id"]]}
+        return {"undone": "merge", "ids": [new["id"]], "failed": len(e["faces"]) - moved}
     return {"undone": None}
 
 
