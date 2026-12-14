@@ -11,7 +11,7 @@ the browser never sees it. Python standard library only.
 
 Env: IMMICH_URL (e.g. http://immich-server:2283), PORT (default 8095), DATA_DIR (default /data)
 """
-import json, os, threading, time, urllib.error, urllib.parse, urllib.request
+import json, os, re, threading, time, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -23,6 +23,24 @@ CONFIG, UNDO, SKIPS = (os.path.join(DATA, f) for f in ("config.json", "undo.json
 NEEDED = ["person.read", "person.create", "person.update", "person.merge", "person.statistics",
           "face.read", "face.update", "asset.read", "asset.view"]
 LOCK = threading.RLock()
+UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+class BadRequest(ValueError):
+    pass
+
+
+def uid(x):
+    """Ids end up in Immich URLs, so only let real UUIDs through."""
+    if not isinstance(x, str) or not UUID.fullmatch(x):
+        raise BadRequest("invalid id")
+    return x
+
+
+def uids(xs):
+    if not isinstance(xs, list) or not xs:
+        raise BadRequest("ids must be a non-empty list")
+    return [uid(x) for x in xs]
 
 
 def load(path, default):
@@ -251,7 +269,15 @@ class H(BaseHTTPRequestHandler):
 
     def body(self):
         n = int(self.headers.get("Content-Length") or 0)
-        return json.loads(self.rfile.read(n) or b"{}") if n else {}
+        if not 0 <= n <= 1 << 20:
+            raise BadRequest("bad Content-Length")
+        try:
+            b = json.loads(self.rfile.read(n) or b"{}") if n else {}
+        except ValueError:
+            raise BadRequest("invalid JSON") from None
+        if not isinstance(b, dict):
+            raise BadRequest("expected a JSON object")
+        return b
 
     def static(self, name, ctype):
         with open(os.path.join(STATIC, name), "rb") as f:
@@ -297,14 +323,16 @@ class H(BaseHTTPRequestHandler):
                     ps = [PEOPLE.slim(p) for p in PEOPLE.people.values() if p["isHidden"]]
                 return self.send(200, sorted(ps, key=lambda p: -p["count"]))
             if u.path.startswith("/api/faces/"):
-                return self.send(200, faces_of(u.path.split("/")[-1], 6))
+                return self.send(200, faces_of(uid(u.path[len("/api/faces/"):]), 6))
             if u.path.startswith("/img/person/"):
-                data, ct = api("GET", f"/people/{u.path.split('/')[-1]}/thumbnail", raw=True)
+                data, ct = api("GET", f"/people/{uid(u.path[len('/img/person/'):])}/thumbnail", raw=True)
                 return self.send(200, data, ct, "private, max-age=600")
             if u.path.startswith("/img/asset/"):
-                data, ct = api("GET", f"/assets/{u.path.split('/')[-1]}/thumbnail?size=preview", raw=True)
+                data, ct = api("GET", f"/assets/{uid(u.path[len('/img/asset/'):])}/thumbnail?size=preview", raw=True)
                 return self.send(200, data, ct, "private, max-age=86400")
             self.send(404, {"error": "not found"})
+        except BadRequest as e:
+            self.send(400, {"error": str(e)})
         except urllib.error.HTTPError as e:
             self.send(502, {"error": f"Immich said {e.code}: {e.read()[:200].decode(errors='replace')}"})
         except Exception as e:
@@ -312,10 +340,16 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
+        # No login, so at least stop other websites from posting here: a cross-site request can't send
+        # Content-Type: application/json without a CORS preflight, which this server never approves.
+        if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+            return self.send(415, {"error": "expected Content-Type: application/json"})
         try:
             b = self.body()
             if u.path == "/api/setup":
                 k = (b.get("apiKey") or "").strip()
+                if not k:
+                    raise BadRequest("Paste an API key first")
                 try:
                     api("GET", "/people?size=1", k=k)
                     api("POST", "/search/metadata", {"size": 1}, k=k)
@@ -327,16 +361,26 @@ class H(BaseHTTPRequestHandler):
             if not key():
                 return self.send(401, {"error": "setup needed"})
             if u.path == "/api/hide":
-                act_hide(b["ids"], True)
+                act_hide(uids(b.get("ids")), True)
             elif u.path == "/api/unhide":
-                act_hide(b["ids"], False)
+                act_hide(uids(b.get("ids")), False)
             elif u.path == "/api/name":
-                act_name(b["id"], b["name"].strip()[:80], b.get("birthDate"))
+                name = str(b.get("name") or "").strip()[:80]
+                birth = b.get("birthDate") or None
+                if not name:
+                    raise BadRequest("name is empty")
+                if birth is not None and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(birth)):
+                    raise BadRequest("birthDate must be YYYY-MM-DD")
+                act_name(uid(b.get("id")), name, birth)
             elif u.path == "/api/merge":
-                act_merge(b["id"], b["target"])
+                src, target = uid(b.get("id")), uid(b.get("target"))
+                if src == target:
+                    raise BadRequest("can't merge a person into themselves")
+                act_merge(src, target)
             elif u.path == "/api/skip":
+                i = uid(b.get("id"))
                 with LOCK:
-                    s = [i for i in load(SKIPS, []) if i != b["id"]] + [b["id"]]
+                    s = [x for x in load(SKIPS, []) if x != i] + [i]
                     save(SKIPS, s[-2000:])
             elif u.path == "/api/hide-small":
                 ids = [p["id"] for p in queue(1) if PEOPLE.counts.get(p["id"], 0) < int(b.get("below", 3))]
@@ -356,6 +400,8 @@ class H(BaseHTTPRequestHandler):
             else:
                 return self.send(404, {"error": "not found"})
             self.send(200, {"ok": True})
+        except BadRequest as e:
+            self.send(400, {"error": str(e)})
         except urllib.error.HTTPError as e:
             self.send(502, {"error": f"Immich said {e.code}: {e.read()[:200].decode(errors='replace')}"})
         except Exception as e:
