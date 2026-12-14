@@ -62,15 +62,23 @@ HOST=127.0.0.1 IMMICH_URL=http://localhost:2283 DATA_DIR=./data python3 app/serv
 ## How it works
 
 ```
-phone browser ──► Face Sorter (Python stdlib, ~330 lines) ──► Immich public API (with your API key)
+phone browser ──► Face Sorter (Python stdlib, ~430 lines) ──► Immich public API (with your API key)
 ```
 
 - Uses **only Immich's public API** – no database access, nothing Immich-version-specific beyond the API. Tested with Immich v3.4.
 - Immich has no "people sorted by photo count" endpoint, so Face Sorter counts once in the background (8 parallel requests) and caches it for 10 minutes.
 - **Hide** = Immich's own "hide person" (`PUT /people`), so nothing is ever deleted.
-- **Merge undo**: before merging, the IDs of all the faces being moved are saved. Undo creates a new person and moves exactly those faces back (`PUT /faces/{id}`).
+- **Merge undo**: before merging, the IDs of all the faces being moved are saved. Undo creates a new person and moves exactly those faces back (`PUT /faces/{new person id}` with each face id).
 - Face crops in the sample strip are cut out of Immich's preview images with CSS using the face bounding boxes – no image processing on the server.
 - The undo history (last 100 actions) and skip list live in `data/`.
+
+### Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+They start `demo/mock_immich.py` and the real server on free ports and run through sorting, merging, undo and the input checks. The mock follows Immich v3.4's API where Face Sorter depends on it (faces come from `GET /faces?id=<asset>`, `PUT /faces/{person id}` moves a face).
 
 ## Security
 
