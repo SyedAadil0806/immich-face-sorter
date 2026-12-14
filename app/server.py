@@ -9,7 +9,8 @@
 Only uses Immich's public API with an API key that is stored server-side (data/config.json);
 the browser never sees it. Python standard library only.
 
-Env: IMMICH_URL (e.g. http://immich-server:2283), PORT (default 8095), DATA_DIR (default /data)
+Env: IMMICH_URL (e.g. http://immich-server:2283), PORT (default 8095), DATA_DIR (default /data),
+     HOST (listen address, default 0.0.0.0 for Docker; use 127.0.0.1 when running it directly)
 """
 import json, os, re, threading, time, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 IMMICH = os.environ.get("IMMICH_URL", "http://127.0.0.1:2283").rstrip("/")
 PORT = int(os.environ.get("PORT", "8095"))
+HOST = os.environ.get("HOST", "0.0.0.0")
 DATA = os.environ.get("DATA_DIR", "/data")
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 CONFIG, UNDO, SKIPS = (os.path.join(DATA, f) for f in ("config.json", "undo.json", "skipped.json"))
@@ -432,5 +434,5 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     os.makedirs(DATA, exist_ok=True)
-    print(f"Face Sorter on :{PORT} -> {IMMICH}", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
+    print(f"Face Sorter on {HOST}:{PORT} -> {IMMICH}", flush=True)
+    ThreadingHTTPServer((HOST, PORT), H).serve_forever()
