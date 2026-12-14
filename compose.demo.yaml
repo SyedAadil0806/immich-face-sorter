@@ -1,0 +1,19 @@
+# Try Face Sorter without Immich: a fake Immich with cartoon people.
+#   docker compose -f compose.demo.yaml up   ->  open http://localhost:8095 and paste any text as the API key
+services:
+  fake-immich:
+    image: python:3.13-alpine
+    command: ["python", "-u", "/demo/mock_immich.py"]
+    volumes:
+      - ./demo:/demo:ro
+  face-sorter:
+    image: python:3.13-alpine
+    command: ["python", "-u", "/app/server.py"]
+    environment:
+      IMMICH_URL: http://fake-immich:2283
+      DATA_DIR: /tmp/face-sorter
+    volumes:
+      - ./app:/app:ro
+    ports:
+      - 127.0.0.1:8095:8095
+    depends_on: [fake-immich]

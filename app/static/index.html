@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#111318">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg">
+<title>Face Sorter</title>
+<style>
+  :root { --bg:#111318; --card:#1c1f26; --line:#2b2f39; --text:#eef0f4; --dim:#9aa1ad; --no:#ef5350; --yes:#43a047; --skip:#7e8ba3; --accent:#8ab4f8; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font:16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overscroll-behavior:none; }
+  body { display:flex; flex-direction:column; padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
+  header { display:flex; align-items:center; gap:8px; padding:12px 16px 4px; }
+  header h1 { font-size:18px; margin:0; flex:1; }
+  .tabs { display:flex; gap:6px; padding:4px 16px 8px; }
+  .tab { flex:1; padding:8px; border-radius:10px; border:1px solid var(--line); background:none; color:var(--dim); font-size:14px; }
+  .tab.on { background:var(--card); color:var(--text); border-color:var(--accent); }
+  .iconbtn { background:none; border:0; color:var(--text); font-size:22px; padding:6px; }
+  .stats { color:var(--dim); font-size:13px; padding:0 16px; }
+  main { flex:1; position:relative; overflow:hidden; }
+  #deck { position:absolute; inset:8px 16px 96px; }
+  .card { position:absolute; inset:0; background:var(--card); border-radius:22px; overflow:hidden; display:flex; flex-direction:column;
+          box-shadow:0 10px 30px rgba(0,0,0,.4); touch-action:none; user-select:none; will-change:transform; }
+  .card.back { transform:scale(.95) translateY(10px); opacity:.6; }
+  .card .big { flex:1; min-height:0; background:#000 center/cover no-repeat; position:relative; }
+  .card .meta { padding:12px 14px 6px; display:flex; justify-content:space-between; align-items:baseline; }
+  .card .meta b { font-size:20px; }
+  .card .meta span { color:var(--dim); font-size:14px; }
+  .strip { display:flex; gap:6px; padding:4px 14px 14px; overflow:hidden; }
+  .face { width:56px; height:56px; flex:0 0 56px; border-radius:12px; background:#000 no-repeat; border:1px solid var(--line); }
+  .stamp { position:absolute; top:22px; padding:6px 14px; border:3px solid; border-radius:10px; font-weight:800; font-size:24px; opacity:0; transform:rotate(-12deg); }
+  .stamp.no { right:18px; color:var(--no); border-color:var(--no); transform:rotate(12deg); }
+  .stamp.yes { left:18px; color:var(--yes); border-color:var(--yes); }
+  .stamp.skip { left:50%; top:auto; bottom:22px; transform:translateX(-50%); color:var(--skip); border-color:var(--skip); }
+  .actions { position:absolute; left:0; right:0; bottom:16px; display:flex; justify-content:center; align-items:center; gap:18px; }
+  .round { width:64px; height:64px; border-radius:50%; border:2px solid var(--line); background:var(--card); font-size:28px; color:var(--text); }
+  .round.small { width:50px; height:50px; font-size:20px; }
+  .round:disabled { opacity:.35; }
+  .empty { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; color:var(--dim); padding:24px; gap:12px; }
+  .empty b { color:var(--text); font-size:20px; }
+  /* sheets */
+  .sheet { position:fixed; inset:0; background:rgba(0,0,0,.55); display:none; align-items:flex-end; z-index:20; }
+  .sheet.open { display:flex; }
+  .panel { width:100%; max-height:88%; background:var(--card); border-radius:20px 20px 0 0; padding:16px 16px calc(16px + env(safe-area-inset-bottom)); display:flex; flex-direction:column; gap:10px; }
+  .panel h2 { margin:0; font-size:18px; display:flex; align-items:center; gap:10px; }
+  .panel h2 img { width:44px; height:44px; border-radius:50%; object-fit:cover; }
+  input[type=text], input[type=date], textarea { width:100%; padding:12px 14px; border-radius:12px; border:1px solid var(--line); background:var(--bg); color:var(--text); font-size:17px; }
+  textarea { min-height:90px; font-family:ui-monospace, monospace; font-size:14px; }
+  .list { overflow:auto; min-height:0; flex:1; display:flex; flex-direction:column; gap:4px; }
+  .row { display:flex; align-items:center; gap:12px; padding:8px; border-radius:12px; background:var(--bg); border:1px solid transparent; text-align:left; color:var(--text); width:100%; font-size:16px; }
+  .row img { width:44px; height:44px; border-radius:50%; object-fit:cover; flex:0 0 44px; background:#000; }
+  .row small { color:var(--dim); display:block; font-size:12px; }
+  .row.match { border-color:var(--accent); }
+  .btns { display:flex; gap:8px; }
+  .btn { flex:1; padding:13px; border-radius:12px; border:0; font-size:16px; font-weight:600; background:var(--line); color:var(--text); }
+  .btn.primary { background:var(--accent); color:#0b1a33; }
+  .btn.danger { background:var(--no); color:#fff; }
+  .hint { color:var(--dim); font-size:13px; margin:0; }
+  .warn { color:#ffb74d; font-size:14px; margin:0; }
+  details summary { color:var(--dim); font-size:14px; }
+  /* rejected grid */
+  #rejected { position:absolute; inset:0 0 0 0; overflow:auto; padding:4px 16px 24px; display:none; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(96px, 1fr)); gap:10px; }
+  .tile { background:var(--card); border-radius:14px; overflow:hidden; border:0; padding:0; color:var(--text); text-align:center; font-size:12px; }
+  .tile img { width:100%; aspect-ratio:1; object-fit:cover; display:block; background:#000; }
+  .tile div { padding:6px 4px; color:var(--dim); }
+  #toast { position:fixed; left:50%; bottom:calc(100px + env(safe-area-inset-bottom)); transform:translateX(-50%); background:#2d3340; padding:10px 16px; border-radius:12px; font-size:14px; z-index:30; display:none; max-width:90%; text-align:center; }
+  .spinner { width:36px; height:36px; border:4px solid var(--line); border-top-color:var(--accent); border-radius:50%; animation:spin 1s linear infinite; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>🙂 Face Sorter</h1>
+  <button class="iconbtn" id="menuBtn" aria-label="Menu">⋮</button>
+</header>
+<div class="tabs">
+  <button class="tab on" data-tab="sort">Sort</button>
+  <button class="tab" data-tab="rejected">Rejected <span id="hiddenCount"></span></button>
+</div>
+<div class="stats" id="stats">&nbsp;</div>
+<main>
+  <div id="deck"></div>
+  <div class="actions" id="actions">
+    <button class="round" id="noBtn" title="Don't know (swipe left)">👈</button>
+    <button class="round small" id="undoBtn" title="Undo">↩️</button>
+    <button class="round small" id="skipBtn" title="Skip (swipe up)">👆</button>
+    <button class="round" id="yesBtn" title="I know them (swipe right)">👉</button>
+  </div>
+  <div id="rejected"><p class="hint">People you swiped left. Tap one to bring them back.</p><div class="grid" id="rejGrid"></div></div>
+</main>
+
+<!-- name sheet -->
+<div class="sheet" id="nameSheet">
+  <div class="panel">
+    <h2><img id="namePic" alt=""> Who is this?</h2>
+    <input type="text" id="nameInput" placeholder="Type a name…" autocomplete="off" autocapitalize="words">
+    <div class="list" id="suggest"></div>
+    <p class="warn" id="dupWarn" hidden></p>
+    <details><summary>Birthday (optional)</summary><input type="date" id="birthInput"></details>
+    <div class="btns">
+      <button class="btn" id="nameCancel">Cancel</button>
+      <button class="btn primary" id="nameSave">Save as new person</button>
+    </div>
+    <p class="hint">Tap someone in the list to merge this face into them.</p>
+  </div>
+</div>
+
+<!-- menu sheet -->
+<div class="sheet" id="menuSheet">
+  <div class="panel">
+    <h2>Menu</h2>
+    <button class="btn danger" id="hideSmall">Hide everyone in fewer than 3 photos</button>
+    <p class="hint">Mostly strangers in the background. They go to Rejected and can be brought back. Undo works too.</p>
+    <button class="btn" id="refreshBtn">Reload people from Immich</button>
+    <button class="btn" id="menuClose">Close</button>
+  </div>
+</div>
+
+<!-- setup sheet -->
+<div class="sheet" id="setupSheet">
+  <div class="panel">
+    <h2>🔑 Connect to Immich</h2>
+    <p class="hint">In Immich: profile picture → Account Settings → API Keys → New API Key. Name it “Face Sorter” and tick these permissions:</p>
+    <p class="hint" id="perms"></p>
+    <textarea id="keyInput" placeholder="Paste the API key here"></textarea>
+    <p class="warn" id="setupErr" hidden></p>
+    <button class="btn primary" id="setupSave">Connect</button>
+    <p class="hint">The key is stored only on this server, never in your browser.</p>
+  </div>
+</div>
+<div id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const api = async (path, body) => {
+  const r = await fetch(path, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+};
+let queue = [], named = [], busy = false, undoCount = 0, current = null;
+let toastTimer;
+function toast(t) { const el = $('#toast'); el.textContent = t; el.style.display = 'block'; clearTimeout(toastTimer); toastTimer = setTimeout(() => el.style.display = 'none', 2600); }
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+const photos = n => `${n} photo${n === 1 ? '' : 's'}`;
+
+// ---------- start ----------
+async function start() {
+  const s = await api('/api/status');
+  if (s.setup) { $('#perms').textContent = s.needed.join(', '); $('#setupSheet').classList.add('open'); return; }
+  if (s.loading) {
+    $('#deck').innerHTML = '<div class="empty"><div class="spinner"></div><b>Counting photos for every person…</b>Takes about a minute the first time.</div>';
+  }
+  await load();
+}
+async function load() {
+  const q = await api('/api/queue');
+  queue = q.next; undoCount = q.undo;
+  $('#stats').textContent = `${q.total} to sort · ${q.named} named · ${q.small} in fewer than 3 photos`;
+  $('#hiddenCount').textContent = q.hidden ? `(${q.hidden})` : '';
+  $('#undoBtn').disabled = !undoCount;
+  named = await api('/api/named');
+  render();
+}
+
+// ---------- cards ----------
+function faceStyle(f) {
+  // crop the face out of the preview image, with some room around it
+  const pad = 0.35, bw = f.x2 - f.x1, bh = f.y2 - f.y1;
+  let w = bw * (1 + 2 * pad), h = bh * (1 + 2 * pad); w = h = Math.max(w, h);
+  let x = (f.x1 + f.x2) / 2 - w / 2, y = (f.y1 + f.y2) / 2 - h / 2;
+  w = Math.min(w, f.w); h = Math.min(h, f.h);
+  x = Math.max(0, Math.min(x, f.w - w)); y = Math.max(0, Math.min(y, f.h - h));
+  const sx = f.w / w * 100, sy = f.h / h * 100;
+  const px = f.w - w ? x / (f.w - w) * 100 : 0, py = f.h - h ? y / (f.h - h) * 100 : 0;
+  return `background-image:url(/img/asset/${f.assetId});background-size:${sx}% ${sy}%;background-position:${px}% ${py}%`;
+}
+function cardEl(p, back) {
+  const el = document.createElement('div');
+  el.className = 'card' + (back ? ' back' : '');
+  el.innerHTML = `<div class="big" style="background-image:url(/img/person/${p.id})">
+      <div class="stamp yes">KNOW</div><div class="stamp no">NOPE</div><div class="stamp skip">SKIP</div></div>
+    <div class="meta"><b>Who is this?</b><span>${photos(p.count)}</span></div>
+    <div class="strip" data-id="${p.id}"></div>`;
+  if (!back) api('/api/faces/' + p.id).then(fs => {
+    const s = el.querySelector('.strip');
+    s.innerHTML = fs.map(f => `<div class="face" style="${faceStyle(f)}"></div>`).join('') || '<span class="hint">No other photos</span>';
+  }).catch(() => {});
+  return el;
+}
+function render() {
+  const deck = $('#deck'); deck.innerHTML = '';
+  current = queue[0] || null;
+  if (!current) {
+    deck.innerHTML = '<div class="empty"><b>All sorted 🎉</b>Nobody left to sort right now. New faces show up here after new photos are backed up.</div>';
+    return;
+  }
+  if (queue[1]) deck.appendChild(cardEl(queue[1], true));
+  const top = cardEl(current, false); deck.appendChild(top); drag(top);
+  queue.slice(1, 4).forEach(p => { new Image().src = '/img/person/' + p.id; });
+}
+
+// ---------- swiping ----------
+function drag(el) {
+  let sx = 0, sy = 0, dx = 0, dy = 0, down = false;
+  const stamp = c => el.querySelector('.stamp.' + c);
+  el.addEventListener('pointerdown', e => { down = true; sx = e.clientX; sy = e.clientY; el.setPointerCapture(e.pointerId); el.style.transition = 'none'; });
+  el.addEventListener('pointermove', e => {
+    if (!down) return;
+    dx = e.clientX - sx; dy = e.clientY - sy;
+    el.style.transform = `translate(${dx}px, ${dy}px) rotate(${dx / 18}deg)`;
+    stamp('yes').style.opacity = Math.max(0, dx / 100);
+    stamp('no').style.opacity = Math.max(0, -dx / 100);
+    stamp('skip').style.opacity = Math.abs(dx) < 60 ? Math.max(0, -dy / 100) : 0;
+  });
+  const up = () => {
+    if (!down) return; down = false;
+    el.style.transition = 'transform .25s ease';
+    if (dx > 110) return decide('yes', el);
+    if (dx < -110) return decide('no', el);
+    if (dy < -110 && Math.abs(dx) < 80) return decide('skip', el);
+    el.style.transform = ''; ['yes', 'no', 'skip'].forEach(c => stamp(c).style.opacity = 0);
+  };
+  el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up);
+}
+function flyOut(el, dir) {
+  if (!el) return;
+  const t = { yes: 'translate(150%, 0) rotate(20deg)', no: 'translate(-150%, 0) rotate(-20deg)', skip: 'translate(0, -150%)' }[dir];
+  el.style.transition = 'transform .3s ease'; el.style.transform = t;
+}
+async function decide(dir, el) {
+  if (busy || !current) return;
+  el = el || $('#deck .card:not(.back)');
+  if (dir === 'yes') { if (el) { el.style.transform = ''; el.querySelectorAll('.stamp').forEach(s => s.style.opacity = 0); } return openName(); }
+  flyOut(el, dir); busy = true;
+  const p = current;
+  try {
+    if (dir === 'no') { await api('/api/hide', { ids: [p.id] }); toast('👈 Moved to Rejected'); }
+    else { await api('/api/skip', { id: p.id }); toast('👆 Skipped – asks again later'); }
+  } catch (e) { toast('⚠️ ' + e.message); }
+  busy = false; await load();
+}
+
+// ---------- naming ----------
+function openName() {
+  $('#namePic').src = '/img/person/' + current.id;
+  $('#nameInput').value = ''; $('#birthInput').value = ''; $('#dupWarn').hidden = true;
+  suggest(''); $('#nameSheet').classList.add('open');
+  setTimeout(() => $('#nameInput').focus(), 50);
+}
+function suggest(t) {
+  const q = t.trim().toLowerCase();
+  const hits = q ? named.filter(p => p.name.toLowerCase().includes(q))
+    .sort((a, b) => (b.name.toLowerCase().startsWith(q) - a.name.toLowerCase().startsWith(q)) || b.count - a.count).slice(0, 30)
+    : named.slice().sort((a, b) => b.count - a.count).slice(0, 12);
+  $('#suggest').innerHTML = hits.map(p => `<button class="row${p.name.toLowerCase() === q ? ' match' : ''}" data-id="${p.id}">
+      <img src="/img/person/${p.id}" loading="lazy" alt=""><span>${esc(p.name)}<small>${photos(p.count)}${p.hidden ? ' · hidden' : ''}</small></span></button>`).join('')
+    || (q ? '<p class="hint">No one with that name yet – Save creates a new person.</p>' : '');
+  $('#dupWarn').hidden = true;
+}
+$('#nameInput').addEventListener('input', e => suggest(e.target.value));
+$('#suggest').addEventListener('click', async e => {
+  const b = e.target.closest('.row'); if (!b || busy) return;
+  const target = named.find(p => p.id === b.dataset.id);
+  busy = true; $('#nameSheet').classList.remove('open'); flyOut($('#deck .card:not(.back)'), 'yes');
+  try { await api('/api/merge', { id: current.id, target: target.id }); toast(`👉 Added to ${target.name}`); }
+  catch (err) { toast('⚠️ ' + err.message); }
+  busy = false; await load();
+});
+let confirmDup = false;
+$('#nameSave').addEventListener('click', async () => {
+  const name = $('#nameInput').value.trim();
+  if (!name || busy) return;
+  const same = named.filter(p => p.name.toLowerCase() === name.toLowerCase());
+  if (same.length && !confirmDup) {
+    $('#dupWarn').textContent = `There's already ${same.length > 1 ? same.length + ' people' : 'someone'} called “${name}”. Tap them above to merge, or tap Save again to create a second “${name}”.`;
+    $('#dupWarn').hidden = false; confirmDup = true; return;
+  }
+  confirmDup = false; busy = true; $('#nameSheet').classList.remove('open'); flyOut($('#deck .card:not(.back)'), 'yes');
+  try { await api('/api/name', { id: current.id, name, birthDate: $('#birthInput').value || undefined }); toast(`👉 Saved as ${name}`); }
+  catch (err) { toast('⚠️ ' + err.message); }
+  busy = false; await load();
+});
+$('#nameInput').addEventListener('input', () => confirmDup = false);
+$('#nameCancel').addEventListener('click', () => $('#nameSheet').classList.remove('open'));
+
+// ---------- buttons ----------
+$('#noBtn').onclick = () => decide('no');
+$('#yesBtn').onclick = () => decide('yes');
+$('#skipBtn').onclick = () => decide('skip');
+$('#undoBtn').onclick = async () => {
+  if (busy) return; busy = true;
+  try { const r = await api('/api/undo', {}); toast(r.undone ? '↩️ Undone' : 'Nothing to undo'); } catch (e) { toast('⚠️ ' + e.message); }
+  busy = false; await load(); if (document.querySelector('.tab.on').dataset.tab === 'rejected') showRejected();
+};
+$('#menuBtn').onclick = () => $('#menuSheet').classList.add('open');
+$('#menuClose').onclick = () => $('#menuSheet').classList.remove('open');
+$('#refreshBtn').onclick = async () => { $('#menuSheet').classList.remove('open'); toast('Reloading…'); await api('/api/refresh', {}); await load(); toast('Up to date'); };
+$('#hideSmall').onclick = async () => {
+  $('#menuSheet').classList.remove('open'); busy = true; toast('Hiding…');
+  try { const r = await api('/api/hide-small', { below: 3 }); toast(`👈 Hid ${r.hidden} people (Undo brings them all back)`); } catch (e) { toast('⚠️ ' + e.message); }
+  busy = false; await load();
+};
+document.querySelectorAll('.sheet').forEach(s => s.addEventListener('click', e => { if (e.target === s && s.id !== 'setupSheet') s.classList.remove('open'); }));
+
+// ---------- tabs / rejected ----------
+document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
+  document.querySelectorAll('.tab').forEach(x => x.classList.toggle('on', x === t));
+  const rej = t.dataset.tab === 'rejected';
+  $('#rejected').style.display = rej ? 'block' : 'none';
+  $('#deck').style.display = $('#actions').style.display = rej ? 'none' : '';
+  if (rej) showRejected();
+});
+async function showRejected() {
+  const list = await api('/api/rejected');
+  $('#rejGrid').innerHTML = list.map(p => `<button class="tile" data-id="${p.id}"><img src="/img/person/${p.id}" loading="lazy" alt="">
+      <div>${p.name ? esc(p.name) + ' · ' : ''}${photos(p.count)}</div></button>`).join('') || '<p class="hint">Nobody here.</p>';
+}
+$('#rejGrid').addEventListener('click', async e => {
+  const t = e.target.closest('.tile'); if (!t) return;
+  t.style.opacity = .3;
+  try { await api('/api/unhide', { ids: [t.dataset.id] }); toast('Brought back – they are in the Sort list again'); t.remove(); } catch (err) { toast('⚠️ ' + err.message); t.style.opacity = 1; }
+  load();
+});
+
+// ---------- setup ----------
+$('#setupSave').onclick = async () => {
+  $('#setupErr').hidden = true;
+  try { await api('/api/setup', { apiKey: $('#keyInput').value }); $('#keyInput').value = ''; $('#setupSheet').classList.remove('open'); start(); }
+  catch (e) { $('#setupErr').textContent = e.message; $('#setupErr').hidden = false; }
+};
+
+// keyboard (for desktop)
+document.addEventListener('keydown', e => {
+  if (document.querySelector('.sheet.open')) return;
+  if (e.key === 'ArrowLeft') decide('no'); if (e.key === 'ArrowRight') decide('yes'); if (e.key === 'ArrowUp') decide('skip');
+  if ((e.ctrlKey || e.metaKey) && e.key === 'z') $('#undoBtn').click();
+});
+start().catch(e => toast('⚠️ ' + e.message));
+</script>
+</body>
+</html>

@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Face Sorter for Immich – swipe through unnamed people.
+
+  👈 left  = don't know them  -> hidden in Immich (see "Rejected", can be restored)
+  👉 right = I know them      -> name them, or pick an existing person to merge into
+  👆 up    = skip / not sure  -> goes to the back of the queue
+  ↩️ undo  = reverses the last action (also merges: the moved faces are remembered)
+
+Only uses Immich's public API with an API key that is stored server-side (data/config.json);
+the browser never sees it. Python standard library only.
+
+Env: IMMICH_URL (e.g. http://immich-server:2283), PORT (default 8095), DATA_DIR (default /data)
+"""
+import json, os, threading, time, urllib.error, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+IMMICH = os.environ.get("IMMICH_URL", "http://127.0.0.1:2283").rstrip("/")
+PORT = int(os.environ.get("PORT", "8095"))
+DATA = os.environ.get("DATA_DIR", "/data")
+STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+CONFIG, UNDO, SKIPS = (os.path.join(DATA, f) for f in ("config.json", "undo.json", "skipped.json"))
+NEEDED = ["person.read", "person.create", "person.update", "person.merge", "person.statistics",
+          "face.read", "face.update", "asset.read", "asset.view"]
+LOCK = threading.RLock()
+
+
+def load(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def save(path, data):
+    tmp = path + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def key():
+    return load(CONFIG, {}).get("apiKey")
+
+
+def api(method, path, body=None, k=None, raw=False, timeout=60):
+    req = urllib.request.Request(IMMICH + "/api" + path, method=method,
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"x-api-key": k or key() or "", "Accept": "application/json",
+                                          **({"Content-Type": "application/json"} if body is not None else {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = r.read()
+        if raw:
+            return data, r.headers.get("Content-Type", "image/jpeg")
+        return json.loads(data) if data else None
+
+
+# ---------- people cache (Immich has no "people sorted by photo count", so we count once and keep it) ----------
+class People:
+    def __init__(self):
+        self.people, self.counts, self.loaded, self.loading = {}, {}, 0, False
+
+    def refresh(self, force=False):
+        with LOCK:
+            if self.loading or (not force and time.time() - self.loaded < 600):
+                return
+            self.loading = True
+        try:
+            people, page = {}, 1
+            while True:
+                r = api("GET", f"/people?withHidden=true&size=500&page={page}")
+                for p in r["people"]:
+                    people[p["id"]] = p
+                if not r.get("hasNextPage"):
+                    break
+                page += 1
+            todo = [i for i in people if i not in self.counts or force]
+
+            def stat(i):
+                try:
+                    return i, api("GET", f"/people/{i}/statistics")["assets"]
+                except Exception:
+                    return i, 0
+            with ThreadPoolExecutor(8) as ex:
+                for i, n in ex.map(stat, todo):
+                    self.counts[i] = n
+            with LOCK:
+                self.people, self.loaded = people, time.time()
+        finally:
+            self.loading = False
+
+    def recount(self, *ids):
+        for i in ids:
+            try:
+                self.counts[i] = api("GET", f"/people/{i}/statistics")["assets"]
+                self.people[i] = api("GET", f"/people/{i}")
+            except urllib.error.HTTPError as e:
+                if e.code in (400, 404):          # merged away / gone
+                    self.people.pop(i, None); self.counts.pop(i, None)
+
+    def slim(self, p):
+        return {"id": p["id"], "name": p["name"], "hidden": p["isHidden"], "count": self.counts.get(p["id"], 0)}
+
+
+PEOPLE = People()
+
+
+def queue(min_count=1):
+    skipped = load(SKIPS, [])
+    with LOCK:
+        unnamed = [p for p in PEOPLE.people.values() if not p["name"] and not p["isHidden"] and PEOPLE.counts.get(p["id"], 0) >= min_count]
+    rank = {i: n for n, i in enumerate(skipped)}
+    unnamed.sort(key=lambda p: (p["id"] in rank, rank.get(p["id"], 0), -PEOPLE.counts.get(p["id"], 0)))
+    return unnamed
+
+
+def faces_of(person_id, limit):
+    """Faces (with boxes) of one person, newest photos first – used for the sample strip and to undo merges."""
+    out, page = [], 1
+    while len(out) < limit:
+        r = api("POST", "/search/metadata", {"personIds": [person_id], "withPeople": True, "size": min(250, max(limit, 6)), "page": page})
+        a = r["assets"]
+        for asset in a["items"]:
+            for p in asset.get("people") or []:
+                if p["id"] == person_id:
+                    for f in p.get("faces", []):
+                        out.append({"faceId": f["id"], "assetId": asset["id"], "w": f["imageWidth"], "h": f["imageHeight"],
+                                    "x1": f["boundingBoxX1"], "y1": f["boundingBoxY1"], "x2": f["boundingBoxX2"], "y2": f["boundingBoxY2"]})
+        if not a.get("nextPage"):
+            break
+        page = int(a["nextPage"])
+    return out[:limit]
+
+
+def push_undo(entry):
+    with LOCK:
+        u = load(UNDO, [])
+        u.append({**entry, "at": time.time()})
+        save(UNDO, u[-100:])
+
+
+# ---------- actions ----------
+def act_hide(ids, hidden=True, log=True):
+    api("PUT", "/people", {"people": [{"id": i, "isHidden": hidden} for i in ids]})
+    for i in ids:
+        if i in PEOPLE.people:
+            PEOPLE.people[i]["isHidden"] = hidden
+    if log:
+        push_undo({"type": "hide" if hidden else "unhide", "ids": ids})
+
+
+def act_name(pid, name, birth=None):
+    old = PEOPLE.people.get(pid, {})
+    body = {"name": name}
+    if birth:
+        body["birthDate"] = birth
+    api("PUT", f"/people/{pid}", body)
+    push_undo({"type": "name", "id": pid, "oldName": old.get("name", ""), "oldBirth": old.get("birthDate")})
+    PEOPLE.recount(pid)
+
+
+def act_merge(src, target):
+    faces = [f["faceId"] for f in faces_of(src, 100000)]          # remember exactly which faces move
+    srcp = PEOPLE.people.get(src, {})
+    api("POST", f"/people/{target}/merge", {"ids": [src]})
+    push_undo({"type": "merge", "src": src, "target": target, "faces": faces, "srcName": srcp.get("name", ""),
+               "srcCount": PEOPLE.counts.get(src, 0)})
+    PEOPLE.people.pop(src, None); PEOPLE.counts.pop(src, None)
+    PEOPLE.recount(target)
+
+
+def undo():
+    with LOCK:
+        u = load(UNDO, [])
+        if not u:
+            return {"undone": None}
+        e = u.pop()
+        save(UNDO, u)
+    t = e["type"]
+    if t in ("hide", "unhide"):
+        act_hide(e["ids"], hidden=(t == "unhide"), log=False)
+        PEOPLE.recount(*e["ids"])
+        return {"undone": t, "ids": e["ids"]}
+    if t == "name":
+        body = {"name": e["oldName"]}
+        api("PUT", f"/people/{e['id']}", body)
+        if not e.get("oldBirth"):
+            try:
+                api("PUT", f"/people/{e['id']}", {"birthDate": None})
+            except Exception:
+                pass
+        PEOPLE.recount(e["id"])
+        return {"undone": "name", "ids": [e["id"]]}
+    if t == "merge":                                             # split the merged faces back into a new person
+        new = api("POST", "/people", {"name": e.get("srcName", "")})
+        def move(fid):
+            try:
+                api("PUT", f"/faces/{fid}", {"id": new["id"]})
+            except Exception:
+                pass
+        with ThreadPoolExecutor(6) as ex:
+            list(ex.map(move, e["faces"]))
+        PEOPLE.recount(new["id"], e["target"])
+        return {"undone": "merge", "ids": [new["id"]]}
+    return {"undone": None}
+
+
+# ---------- HTTP ----------
+class H(BaseHTTPRequestHandler):
+    def send(self, code, data, ctype="application/json", cache=None):
+        body = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache or "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(n) or b"{}") if n else {}
+
+    def static(self, name, ctype):
+        with open(os.path.join(STATIC, name), "rb") as f:
+            self.send(200, f.read(), ctype, "no-cache")
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(u.query)
+        try:
+            if u.path in ("/", "/index.html"):
+                return self.static("index.html", "text/html; charset=utf-8")
+            if u.path == "/manifest.webmanifest":
+                return self.static("manifest.webmanifest", "application/manifest+json")
+            if u.path == "/icon.svg":
+                return self.static("icon.svg", "image/svg+xml")
+            if u.path == "/health":
+                return self.send(200, {"ok": True})
+            if u.path == "/api/status":
+                if not key():
+                    return self.send(200, {"setup": True, "needed": NEEDED})
+                threading.Thread(target=PEOPLE.refresh, daemon=True).start()
+                return self.send(200, {"setup": False, "loading": not PEOPLE.loaded, "undo": len(load(UNDO, []))})
+            if not key():
+                return self.send(401, {"error": "setup needed"})
+            if u.path == "/api/queue":
+                if not PEOPLE.loaded:
+                    PEOPLE.refresh()
+                mn = int((qs.get("min") or ["1"])[0])
+                q = queue(mn)
+                with LOCK:
+                    named = sum(1 for p in PEOPLE.people.values() if p["name"] and not p["isHidden"])
+                    hidden = sum(1 for p in PEOPLE.people.values() if p["isHidden"])
+                small = sum(1 for p in q if PEOPLE.counts.get(p["id"], 0) < 3)
+                return self.send(200, {"total": len(q), "named": named, "hidden": hidden, "small": small,
+                                       "undo": len(load(UNDO, [])), "next": [PEOPLE.slim(p) for p in q[:5]]})
+            if u.path == "/api/named":
+                with LOCK:
+                    ps = [PEOPLE.slim(p) for p in PEOPLE.people.values() if p["name"]]
+                return self.send(200, sorted(ps, key=lambda p: (p["name"].lower(), -p["count"])))
+            if u.path == "/api/rejected":
+                with LOCK:
+                    ps = [PEOPLE.slim(p) for p in PEOPLE.people.values() if p["isHidden"]]
+                return self.send(200, sorted(ps, key=lambda p: -p["count"]))
+            if u.path.startswith("/api/faces/"):
+                return self.send(200, faces_of(u.path.split("/")[-1], 6))
+            if u.path.startswith("/img/person/"):
+                data, ct = api("GET", f"/people/{u.path.split('/')[-1]}/thumbnail", raw=True)
+                return self.send(200, data, ct, "private, max-age=600")
+            if u.path.startswith("/img/asset/"):
+                data, ct = api("GET", f"/assets/{u.path.split('/')[-1]}/thumbnail?size=preview", raw=True)
+                return self.send(200, data, ct, "private, max-age=86400")
+            self.send(404, {"error": "not found"})
+        except urllib.error.HTTPError as e:
+            self.send(502, {"error": f"Immich said {e.code}: {e.read()[:200].decode(errors='replace')}"})
+        except Exception as e:
+            self.send(500, {"error": str(e)[:300]})
+
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        try:
+            b = self.body()
+            if u.path == "/api/setup":
+                k = (b.get("apiKey") or "").strip()
+                try:
+                    api("GET", "/people?size=1", k=k)
+                    api("POST", "/search/metadata", {"size": 1}, k=k)
+                except urllib.error.HTTPError as e:
+                    return self.send(400, {"error": f"Immich refused this key ({e.code}). Give it these permissions: " + ", ".join(NEEDED)})
+                save(CONFIG, {"apiKey": k})
+                threading.Thread(target=PEOPLE.refresh, args=(True,), daemon=True).start()
+                return self.send(200, {"ok": True})
+            if not key():
+                return self.send(401, {"error": "setup needed"})
+            if u.path == "/api/hide":
+                act_hide(b["ids"], True)
+            elif u.path == "/api/unhide":
+                act_hide(b["ids"], False)
+            elif u.path == "/api/name":
+                act_name(b["id"], b["name"].strip()[:80], b.get("birthDate"))
+            elif u.path == "/api/merge":
+                act_merge(b["id"], b["target"])
+            elif u.path == "/api/skip":
+                with LOCK:
+                    s = [i for i in load(SKIPS, []) if i != b["id"]] + [b["id"]]
+                    save(SKIPS, s[-2000:])
+            elif u.path == "/api/hide-small":
+                ids = [p["id"] for p in queue(1) if PEOPLE.counts.get(p["id"], 0) < int(b.get("below", 3))]
+                for n in range(0, len(ids), 200):
+                    api("PUT", "/people", {"people": [{"id": i, "isHidden": True} for i in ids[n:n + 200]]})
+                for i in ids:
+                    PEOPLE.people[i]["isHidden"] = True
+                push_undo({"type": "hide", "ids": ids})
+                return self.send(200, {"ok": True, "hidden": len(ids)})
+            elif u.path == "/api/undo":
+                return self.send(200, undo())
+            elif u.path == "/api/refresh":
+                PEOPLE.refresh(force=True)
+            else:
+                return self.send(404, {"error": "not found"})
+            self.send(200, {"ok": True})
+        except urllib.error.HTTPError as e:
+            self.send(502, {"error": f"Immich said {e.code}: {e.read()[:200].decode(errors='replace')}"})
+        except Exception as e:
+            self.send(500, {"error": str(e)[:300]})
+
+    def log_message(self, *a):
+        pass
+
+
+if __name__ == "__main__":
+    os.makedirs(DATA, exist_ok=True)
+    print(f"Face Sorter on :{PORT} -> {IMMICH}", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
