@@ -203,19 +203,24 @@ def undo():
             return {"undone": None}
         e = u.pop()
         save(UNDO, u)
+    try:
+        return undo_entry(e)
+    except Exception:                                            # Immich refused: keep the entry so Undo can be retried
+        with LOCK:
+            u = load(UNDO, [])
+            u.append(e)
+            save(UNDO, u[-100:])
+        raise
+
+
+def undo_entry(e):
     t = e["type"]
     if t in ("hide", "unhide"):
         act_hide(e["ids"], hidden=(t == "unhide"), log=False)
         PEOPLE.recount(*e["ids"])
         return {"undone": t, "ids": e["ids"]}
     if t == "name":
-        body = {"name": e["oldName"]}
-        api("PUT", f"/people/{e['id']}", body)
-        if not e.get("oldBirth"):
-            try:
-                api("PUT", f"/people/{e['id']}", {"birthDate": None})
-            except Exception:
-                pass
+        api("PUT", f"/people/{e['id']}", {"name": e["oldName"], "birthDate": e.get("oldBirth")})   # also restores an old birthday
         PEOPLE.recount(e["id"])
         return {"undone": "name", "ids": [e["id"]]}
     if t == "merge":                                             # split the merged faces back into a new person
@@ -335,6 +340,8 @@ class H(BaseHTTPRequestHandler):
                     save(SKIPS, s[-2000:])
             elif u.path == "/api/hide-small":
                 ids = [p["id"] for p in queue(1) if PEOPLE.counts.get(p["id"], 0) < int(b.get("below", 3))]
+                if not ids:                               # nothing to hide: don't add an empty undo step
+                    return self.send(200, {"ok": True, "hidden": 0})
                 for n in range(0, len(ids), 200):
                     api("PUT", "/people", {"people": [{"id": i, "isHidden": True} for i in ids[n:n + 200]]})
                 PEOPLE.set_hidden(ids, True)
