@@ -58,8 +58,18 @@ def save(path, data):
     os.replace(tmp, path)
 
 
+_key = []                                     # cached so proxied images don't read config.json every time
+
+
 def key():
-    return load(CONFIG, {}).get("apiKey")
+    if not _key:
+        _key.append(load(CONFIG, {}).get("apiKey"))
+    return _key[0]
+
+
+def set_key(k):
+    save(CONFIG, {"apiKey": k})
+    _key[:] = [k]
 
 
 def api(method, path, body=None, k=None, raw=False, timeout=60):
@@ -258,14 +268,23 @@ def undo_entry(e):
 
 # ---------- HTTP ----------
 class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"                 # keep-alive: a card loads ~8 images, saves a handshake for each
+    timeout = 60                                  # ... and idle connections don't hold a thread forever
+
     def send(self, code, data, ctype="application/json", cache=None):
         body = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", cache or "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", cache or "no-store")
+            if code >= 400:                       # the request body may be unread: don't reuse the connection
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):   # the browser went away (e.g. swiped past an image)
+            self.close_connection = True
 
     def body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -355,7 +374,7 @@ class H(BaseHTTPRequestHandler):
                     api("POST", "/search/metadata", {"size": 1}, k=k)
                 except urllib.error.HTTPError as e:
                     return self.send(400, {"error": f"Immich refused this key ({e.code}). Give it these permissions: " + ", ".join(NEEDED)})
-                save(CONFIG, {"apiKey": k})
+                set_key(k)
                 threading.Thread(target=PEOPLE.refresh, args=(True,), daemon=True).start()
                 return self.send(200, {"ok": True})
             if not key():
