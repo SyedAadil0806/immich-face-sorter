@@ -3,13 +3,16 @@
 
 Serves cartoon people (generated SVGs – no real photos) through the few Immich API endpoints Face Sorter uses.
 Any API key is accepted. State lives in memory, so restarting resets the demo.
+Mirrors Immich v3.4 where it matters: search results list people without faces, GET /faces?id=<asset> gives the
+boxes, PUT /faces/{person id} moves the face in the body, and merges report success per person.
 
-    python3 demo/mock_immich.py            # listens on :2283
+    python3 demo/mock_immich.py            # listens on :2283 (MOCK_DELAY=0.2 slows /statistics, to test loading)
 """
-import json, os, random, re, uuid
+import json, os, random, re, time, urllib.parse, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "2283"))
+DELAY = float(os.environ.get("MOCK_DELAY", "0"))
 rnd = random.Random(7)
 W, H = 800, 600
 
@@ -109,10 +112,12 @@ class Handler(BaseHTTPRequestHandler):
             pid = new_person(self.body().get("name", ""))
             return self.send(201, pub(people[pid]))
         if method == "PUT" and path == "/api/people":
+            res = []
             for x in self.body()["people"]:
                 if x["id"] in people:
                     people[x["id"]]["isHidden"] = x.get("isHidden", people[x["id"]]["isHidden"])
-            return self.send(200, [])
+                res.append({"id": x["id"], "success": x["id"] in people} | ({} if x["id"] in people else {"error": "unknown"}))
+            return self.send(200, res)
         if m:
             pid, sub = m.group(1), m.group(2)
             if pid not in people:
@@ -121,6 +126,7 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and not sub:
                 return self.send(200, pub(p))
             if method == "GET" and sub == "/statistics":
+                time.sleep(DELAY)
                 return self.send(200, {"assets": count(pid)})
             if method == "GET" and sub == "/thumbnail":
                 return self.send(200, svg(250, 250, face_svg(p["look"], 125, 112, 55), "#e8eaf0"), "image/svg+xml")
@@ -131,17 +137,30 @@ class Handler(BaseHTTPRequestHandler):
                         p[k] = b[k]
                 return self.send(200, pub(p))
             if method == "POST" and sub == "/merge":
+                res = [{"id": pid, "success": True}]
                 for src in self.body()["ids"]:
+                    if src not in people or src == pid:
+                        res.append({"id": src, "success": False, "error": "not_found"})
+                        continue
                     for f in faces.values():
                         if f["person"] == src:
                             f["person"] = pid
                     people.pop(src, None)
-                return self.send(200, [{"id": pid, "success": True}])
+                    res.append({"id": src, "success": True})
+                return self.send(200, res)
+        if method == "GET" and path == "/api/faces":
+            aid = (urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("id") or [""])[0]
+            if aid not in assets:
+                return self.send(400, {"message": "Not found or no asset.read access"})
+            return self.send(200, [{**face_box(faces[fid]), "person": pub(people[faces[fid]["person"]]) if faces[fid]["person"] in people else None}
+                                   for fid in assets[aid]["faces"]])
         m = re.fullmatch(r"/api/faces/([\w-]+)", path)
-        if method == "PUT" and m and m.group(1) in faces:
-            f = faces[m.group(1)]
-            f["person"] = self.body()["id"]
-            return self.send(200, {"id": f["person"]})
+        if method == "PUT" and m and m.group(1) in people:     # path = target person, body = face
+            fid = self.body()["id"]
+            if fid not in faces:
+                return self.send(400, {"message": "Face not found"})
+            faces[fid]["person"] = m.group(1)
+            return self.send(200, pub(people[m.group(1)]))
         m = re.fullmatch(r"/api/assets/([\w-]+)/thumbnail", path)
         if method == "GET" and m and m.group(1) in assets:
             a = assets[m.group(1)]
@@ -159,7 +178,7 @@ class Handler(BaseHTTPRequestHandler):
                 byp = {}
                 for fid in a["faces"]:
                     byp.setdefault(faces[fid]["person"], []).append(face_box(faces[fid]))
-                items.append({"id": a["id"], "people": [{"id": q, "faces": fs} for q, fs in byp.items()] if b.get("withPeople") else None})
+                items.append({"id": a["id"], "people": [pub(people[q]) for q in byp if q in people] if b.get("withPeople") else []})
             return self.send(200, {"assets": {"items": items, "total": len(hits), "nextPage": str(page + 1) if page * size < len(hits) else None}})
         self.send(404, {"message": f"mock: {method} {path} not implemented"})
 

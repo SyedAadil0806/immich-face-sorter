@@ -151,19 +151,31 @@ const photos = n => `${n} photo${n === 1 ? '' : 's'}`;
 async function start() {
   const s = await api('/api/status');
   if (s.setup) { $('#perms').textContent = s.needed.join(', '); $('#setupSheet').classList.add('open'); return; }
-  if (s.loading) {
-    $('#deck').innerHTML = '<div class="empty"><div class="spinner"></div><b>Counting photos for every person…</b>Takes about a minute the first time.</div>';
-  }
   await load();
 }
+let pollTimer;
 async function load() {
+  clearTimeout(pollTimer);
   const q = await api('/api/queue');
+  if (q.loading) {                       // first count still running: show progress and ask again
+    queue = []; current = null;
+    $('#deck').innerHTML = '<div class="empty"><div class="spinner"></div><b>Counting photos for every person…</b><span></span></div>';
+    $('#deck .empty span').textContent = q.error ? q.error + ' – retrying…' : 'Takes about a minute the first time.';
+    pollTimer = setTimeout(() => load().catch(e => toast('⚠️ ' + e.message)), q.error ? 5000 : 1500);
+    return;
+  }
   queue = q.next; undoCount = q.undo;
   $('#stats').textContent = `${q.total} to sort · ${q.named} named · ${q.small} in fewer than 3 photos`;
   $('#hiddenCount').textContent = q.hidden ? `(${q.hidden})` : '';
   $('#undoBtn').disabled = !undoCount;
   named = await api('/api/named');
   render();
+}
+
+// after an action: stay busy until the next card is there, so a fast second swipe or key press
+// can't act on the person that was just sorted
+async function reload() {
+  try { await load(); } catch (e) { toast('⚠️ ' + e.message); } finally { busy = false; }
 }
 
 // ---------- cards ----------
@@ -207,7 +219,7 @@ function render() {
 function drag(el) {
   let sx = 0, sy = 0, dx = 0, dy = 0, down = false;
   const stamp = c => el.querySelector('.stamp.' + c);
-  el.addEventListener('pointerdown', e => { down = true; sx = e.clientX; sy = e.clientY; el.setPointerCapture(e.pointerId); el.style.transition = 'none'; });
+  el.addEventListener('pointerdown', e => { down = true; sx = e.clientX; sy = e.clientY; dx = dy = 0; el.setPointerCapture(e.pointerId); el.style.transition = 'none'; });
   el.addEventListener('pointermove', e => {
     if (!down) return;
     dx = e.clientX - sx; dy = e.clientY - sy;
@@ -241,13 +253,13 @@ async function decide(dir, el) {
     if (dir === 'no') { await api('/api/hide', { ids: [p.id] }); toast('👈 Moved to Rejected'); }
     else { await api('/api/skip', { id: p.id }); toast('👆 Skipped – asks again later'); }
   } catch (e) { toast('⚠️ ' + e.message); }
-  busy = false; await load();
+  await reload();
 }
 
 // ---------- naming ----------
 function openName() {
   $('#namePic').src = '/img/person/' + current.id;
-  $('#nameInput').value = ''; $('#birthInput').value = ''; $('#dupWarn').hidden = true;
+  $('#nameInput').value = ''; $('#birthInput').value = ''; $('#dupWarn').hidden = true; confirmDup = false;
   suggest(''); $('#nameSheet').classList.add('open');
   setTimeout(() => $('#nameInput').focus(), 50);
 }
@@ -268,7 +280,7 @@ $('#suggest').addEventListener('click', async e => {
   busy = true; $('#nameSheet').classList.remove('open'); flyOut($('#deck .card:not(.back)'), 'yes');
   try { await api('/api/merge', { id: current.id, target: target.id }); toast(`👉 Added to ${target.name}`); }
   catch (err) { toast('⚠️ ' + err.message); }
-  busy = false; await load();
+  await reload();
 });
 let confirmDup = false;
 $('#nameSave').addEventListener('click', async () => {
@@ -282,9 +294,10 @@ $('#nameSave').addEventListener('click', async () => {
   confirmDup = false; busy = true; $('#nameSheet').classList.remove('open'); flyOut($('#deck .card:not(.back)'), 'yes');
   try { await api('/api/name', { id: current.id, name, birthDate: $('#birthInput').value || undefined }); toast(`👉 Saved as ${name}`); }
   catch (err) { toast('⚠️ ' + err.message); }
-  busy = false; await load();
+  await reload();
 });
 $('#nameInput').addEventListener('input', () => confirmDup = false);
+$('#nameInput').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); $('#nameSave').click(); } });
 $('#nameCancel').addEventListener('click', () => $('#nameSheet').classList.remove('open'));
 
 // ---------- buttons ----------
@@ -293,16 +306,19 @@ $('#yesBtn').onclick = () => decide('yes');
 $('#skipBtn').onclick = () => decide('skip');
 $('#undoBtn').onclick = async () => {
   if (busy) return; busy = true;
-  try { const r = await api('/api/undo', {}); toast(r.undone ? '↩️ Undone' : 'Nothing to undo'); } catch (e) { toast('⚠️ ' + e.message); }
-  busy = false; await load(); if (document.querySelector('.tab.on').dataset.tab === 'rejected') showRejected();
+  try { const r = await api('/api/undo', {}); toast(!r.undone ? 'Nothing to undo' : r.failed ? `↩️ Undone, but ${r.failed} face${r.failed === 1 ? '' : 's'} could not be moved back` : '↩️ Undone'); } catch (e) { toast('⚠️ ' + e.message); }
+  await reload(); if (document.querySelector('.tab.on').dataset.tab === 'rejected') showRejected();
 };
 $('#menuBtn').onclick = () => $('#menuSheet').classList.add('open');
 $('#menuClose').onclick = () => $('#menuSheet').classList.remove('open');
-$('#refreshBtn').onclick = async () => { $('#menuSheet').classList.remove('open'); toast('Reloading…'); await api('/api/refresh', {}); await load(); toast('Up to date'); };
+$('#refreshBtn').onclick = async () => {
+  $('#menuSheet').classList.remove('open'); toast('Reloading…');
+  try { await api('/api/refresh', {}); await load(); toast('Up to date'); } catch (e) { toast('⚠️ ' + e.message); }
+};
 $('#hideSmall').onclick = async () => {
   $('#menuSheet').classList.remove('open'); busy = true; toast('Hiding…');
   try { const r = await api('/api/hide-small', { below: 3 }); toast(`👈 Hid ${r.hidden} people (Undo brings them all back)`); } catch (e) { toast('⚠️ ' + e.message); }
-  busy = false; await load();
+  await reload();
 };
 document.querySelectorAll('.sheet').forEach(s => s.addEventListener('click', e => { if (e.target === s && s.id !== 'setupSheet') s.classList.remove('open'); }));
 

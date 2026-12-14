@@ -47,6 +47,7 @@ Open <http://localhost:8095> and paste any text as the API key. The demo runs a 
    `person.read` `person.create` `person.update` `person.merge` `person.statistics` `face.read` `face.update` `asset.read` `asset.view`
 2. Set `IMMICH_URL` in [`compose.yaml`](compose.yaml) and start it:
    ```bash
+   mkdir -p data   # create it yourself: a folder Docker creates belongs to root, and the container runs as 1000:1000
    docker compose up -d
    ```
 3. Open `http://<your-server>:8095` and paste the key. It's stored on the server only (`data/config.json`, mode 600) – the browser never sees it.
@@ -55,27 +56,36 @@ Open <http://localhost:8095> and paste any text as the API key. The demo runs a 
 No Docker? It's one Python file with no dependencies:
 
 ```bash
-IMMICH_URL=http://localhost:2283 DATA_DIR=./data python3 app/server.py
+HOST=127.0.0.1 IMMICH_URL=http://localhost:2283 DATA_DIR=./data python3 app/server.py
 ```
 
 ## How it works
 
 ```
-phone browser ──► Face Sorter (Python stdlib, ~330 lines) ──► Immich public API (with your API key)
+phone browser ──► Face Sorter (Python stdlib, ~430 lines) ──► Immich public API (with your API key)
 ```
 
 - Uses **only Immich's public API** – no database access, nothing Immich-version-specific beyond the API. Tested with Immich v3.4.
 - Immich has no "people sorted by photo count" endpoint, so Face Sorter counts once in the background (8 parallel requests) and caches it for 10 minutes.
 - **Hide** = Immich's own "hide person" (`PUT /people`), so nothing is ever deleted.
-- **Merge undo**: before merging, the IDs of all the faces being moved are saved. Undo creates a new person and moves exactly those faces back (`PUT /faces/{id}`).
+- **Merge undo**: before merging, the IDs of all the faces being moved are saved. Undo creates a new person and moves exactly those faces back (`PUT /faces/{new person id}` with each face id).
 - Face crops in the sample strip are cut out of Immich's preview images with CSS using the face bounding boxes – no image processing on the server.
 - The undo history (last 100 actions) and skip list live in `data/`.
+
+### Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+They start `demo/mock_immich.py` and the real server on free ports and run through sorting, merging, undo and the input checks. The mock follows Immich v3.4's API where Face Sorter depends on it (faces come from `GET /faces?id=<asset>`, `PUT /faces/{person id}` moves a face).
 
 ## Security
 
 Face Sorter has **no login of its own**: anyone who can open the page can rename, merge and hide people in your Immich (using your key). So:
 
-- Keep it private – the default compose file only listens on `127.0.0.1`.
+- Keep it private – the default compose file only listens on `127.0.0.1` (without Docker, set `HOST=127.0.0.1`; the default `0.0.0.0` is for inside a container).
+- POSTs must be `Content-Type: application/json`, so other websites open in your browser can't send actions to it.
 - To use it from your phone, put it behind a VPN like Tailscale/WireGuard, or a reverse proxy with authentication. **Don't expose it to the internet.**
 - Give the API key only the permissions listed above.
 

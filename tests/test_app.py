@@ -1,0 +1,202 @@
+"""End-to-end tests: the real server.py against demo/mock_immich.py, both started as subprocesses.
+
+    python3 -m unittest discover -s tests -v
+
+Standard library only, like the app. The mock follows Immich v3.4's API where Face Sorter depends on it.
+"""
+import json, os, socket, subprocess, sys, tempfile, time, unittest, urllib.error, urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class App:
+    """One mock Immich + one Face Sorter with a fresh data dir."""
+
+    def __init__(self, mock_delay=0):
+        self.data = tempfile.TemporaryDirectory()
+        self.mock_port = mp = free_port()
+        self.port = free_port()
+        env = dict(os.environ, PORT=str(mp), MOCK_DELAY=str(mock_delay))
+        self.mock = subprocess.Popen([sys.executable, "-I", os.path.join(ROOT, "demo", "mock_immich.py")], env=env,
+                                     stdout=subprocess.DEVNULL)
+        env = dict(os.environ, IMMICH_URL=f"http://127.0.0.1:{mp}", PORT=str(self.port), HOST="127.0.0.1",
+                   DATA_DIR=self.data.name)
+        self.app = subprocess.Popen([sys.executable, "-I", os.path.join(ROOT, "app", "server.py")], env=env,
+                                    stdout=subprocess.DEVNULL)
+        self.wait(lambda: self.get("/health"))
+        self.wait(lambda: urllib.request.urlopen(f"http://127.0.0.1:{mp}/api/people", timeout=2))
+
+    @staticmethod
+    def wait(fn, timeout=20):
+        end = time.time() + timeout
+        while True:
+            try:
+                r = fn()
+                if r:
+                    return r
+            except (OSError, urllib.error.URLError):
+                pass
+            if time.time() > end:
+                raise TimeoutError("not ready")
+            time.sleep(0.1)
+
+    def req(self, path, body=None, ctype="application/json"):
+        data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
+        r = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data, method="GET" if data is None else "POST",
+                                   headers={"Content-Type": ctype} if data is not None else {})
+        try:
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                raw = resp.read()
+                return resp.status, json.loads(raw) if resp.headers.get_content_type() == "application/json" else raw
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read() or b"{}")
+
+    def get(self, path):
+        return self.req(path)[1]
+
+    def post(self, path, body=None):
+        code, j = self.req(path, {} if body is None else body)
+        assert code == 200, (path, code, j)
+        return j
+
+    def immich(self, path):
+        """Ask the mock directly, to check what really changed in "Immich"."""
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.mock_port}/api{path}", timeout=10) as r:
+            return json.loads(r.read())
+
+    def setup(self):
+        self.post("/api/setup", {"apiKey": "test"})
+        return self.wait(lambda: (lambda q: q if not q.get("loading") else None)(self.get("/api/queue")))
+
+    def person(self, pid):
+        for path in ("/api/named", "/api/rejected"):
+            for p in self.get(path):
+                if p["id"] == pid:
+                    return p
+        q = self.get("/api/queue")
+        return next((p for p in q["next"] if p["id"] == pid), None)
+
+    def close(self):
+        for p in (self.app, self.mock):
+            p.terminate()
+            p.wait(10)
+        self.data.cleanup()
+
+
+class FaceSorterTest(unittest.TestCase):
+    def setUp(self):
+        self.a = App()
+        self.addCleanup(self.a.close)
+        self.q = self.a.setup()
+
+    def test_queue_sorted_by_photo_count(self):
+        counts = [p["count"] for p in self.q["next"]]
+        self.assertEqual(self.q["total"], 26)
+        self.assertEqual(counts, sorted(counts, reverse=True))
+
+    def test_sample_faces_have_boxes(self):
+        pid = self.q["next"][0]["id"]
+        fs = self.a.get(f"/api/faces/{pid}")
+        self.assertEqual(len(fs), 6)
+        for f in fs:
+            self.assertLess(f["x1"], f["x2"]); self.assertLess(f["y1"], f["y2"])
+            self.assertEqual((f["w"], f["h"]), (800, 600))
+
+    def test_hide_and_undo(self):
+        pid = self.q["next"][0]["id"]
+        self.a.post("/api/hide", {"ids": [pid]})
+        self.assertTrue(self.a.person(pid)["hidden"])
+        self.assertEqual(self.a.get("/api/queue")["total"], 25)
+        self.assertEqual(self.a.post("/api/undo")["undone"], "hide")
+        self.assertFalse(self.a.person(pid)["hidden"])
+        self.assertEqual(self.a.get("/api/queue")["total"], 26)
+
+    def test_name_and_undo_restores_birthday(self):
+        pid = self.q["next"][0]["id"]
+        self.a.post("/api/name", {"id": pid, "name": "Kim", "birthDate": "1990-05-01"})
+        self.a.post("/api/name", {"id": pid, "name": "Kimberly", "birthDate": "1991-06-02"})
+        self.assertEqual(self.a.immich(f"/people/{pid}")["birthDate"], "1991-06-02")
+        self.a.post("/api/undo")
+        p = self.a.immich(f"/people/{pid}")
+        self.assertEqual((p["name"], p["birthDate"]), ("Kim", "1990-05-01"))
+        self.a.post("/api/undo")
+        p = self.a.immich(f"/people/{pid}")
+        self.assertEqual((p["name"], p["birthDate"]), ("", None))
+        self.assertEqual(self.a.get("/api/queue")["total"], 26)
+
+    def test_merge_and_undo_moves_the_faces_back(self):
+        src = self.q["next"][0]
+        target = max(self.a.get("/api/named"), key=lambda p: p["count"])
+        self.a.post("/api/merge", {"id": src["id"], "target": target["id"]})
+        merged = self.a.person(target["id"])["count"]
+        self.assertGreater(merged, target["count"])
+        self.assertEqual(self.a.get("/api/queue")["total"], 25)
+
+        r = self.a.post("/api/undo")
+        self.assertEqual((r["undone"], r["failed"]), ("merge", 0))
+        self.assertEqual(self.a.person(target["id"])["count"], target["count"])
+        back = self.a.person(r["ids"][0])
+        self.assertEqual(back["count"], src["count"])
+        self.assertEqual(self.a.get("/api/queue")["total"], 26)
+
+    def test_refused_hide_is_not_cached_or_undoable(self):
+        code, _ = self.a.req("/api/hide", {"ids": ["00000000-0000-4000-8000-000000000000"]})
+        self.assertEqual(code, 500)
+        self.assertEqual(self.a.get("/api/queue")["undo"], 0)
+
+    def test_merge_into_self_is_refused(self):
+        pid = self.q["next"][0]["id"]
+        code, j = self.a.req("/api/merge", {"id": pid, "target": pid})
+        self.assertEqual(code, 400)
+        self.assertEqual(self.a.get("/api/queue")["undo"], 0)
+
+    def test_skip_goes_to_the_back(self):
+        first = self.q["next"][0]["id"]
+        self.a.post("/api/skip", {"id": first})
+        self.assertNotEqual(self.a.get("/api/queue")["next"][0]["id"], first)
+
+    def test_hide_small_is_one_undo_step_and_noop_adds_none(self):
+        r = self.a.post("/api/hide-small", {"below": 3})
+        self.assertEqual(r["hidden"], self.q["small"])
+        self.assertEqual(self.a.get("/api/queue")["undo"], 1)
+        self.assertEqual(self.a.post("/api/hide-small", {"below": 3})["hidden"], 0)
+        self.assertEqual(self.a.get("/api/queue")["undo"], 1)
+        self.a.post("/api/undo")
+        self.assertEqual(self.a.get("/api/queue")["total"], 26)
+
+    def test_cross_site_post_refused(self):
+        for ctype in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data"):
+            code, _ = self.a.req("/api/hide-small", b'{"below": 3}', ctype)
+            self.assertEqual(code, 415, ctype)
+        self.assertEqual(self.a.get("/api/queue")["hidden"], 0)
+
+    def test_invalid_input(self):
+        pid = self.q["next"][0]["id"]
+        for path, body in [("/api/skip", {"id": "../../server-info"}), ("/api/hide", {"ids": "x"}), ("/api/hide", {"ids": []}),
+                           ("/api/name", {"id": pid, "name": "  "}), ("/api/name", {"id": pid, "name": "A", "birthDate": "soon"}),
+                           ("/api/setup", {"apiKey": ""}), ("/api/undo", b"not json"), ("/api/undo", b"[1]")]:
+            self.assertEqual(self.a.req(path, body)[0], 400, (path, body))
+        self.assertEqual(self.a.req("/img/person/..%2F..%2Fserver-info")[0], 400)
+        self.assertEqual(self.a.req(f"/img/person/{pid}")[0], 200)
+
+
+class FirstLoadTest(unittest.TestCase):
+    def test_queue_reports_loading_instead_of_empty(self):
+        a = App(mock_delay=0.3)                   # ~35 people / 8 threads * 0.3 s: the first count takes > 1 s
+        self.addCleanup(a.close)
+        a.post("/api/setup", {"apiKey": "test"})
+        q = a.get("/api/queue")
+        self.assertTrue(q.get("loading"), q)      # used to be {"total": 0, "next": []} -> "All sorted 🎉"
+        q = a.wait(lambda: (lambda q: q if not q.get("loading") else None)(a.get("/api/queue")))
+        self.assertEqual(q["total"], 26)
+
+
+if __name__ == "__main__":
+    unittest.main()
