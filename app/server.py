@@ -59,13 +59,14 @@ def api(method, path, body=None, k=None, raw=False, timeout=60):
 # ---------- people cache (Immich has no "people sorted by photo count", so we count once and keep it) ----------
 class People:
     def __init__(self):
-        self.people, self.counts, self.loaded, self.loading = {}, {}, 0, False
+        self.people, self.counts, self.loaded, self.loading, self.error = {}, {}, 0, False, None
+        self.touched = set()                      # changed by an action while a refresh was running
 
     def refresh(self, force=False):
         with LOCK:
             if self.loading or (not force and time.time() - self.loaded < 600):
                 return
-            self.loading = True
+            self.loading, self.touched = True, set()
         try:
             people, page = {}, 1
             while True:
@@ -81,23 +82,44 @@ class People:
                 try:
                     return i, api("GET", f"/people/{i}/statistics")["assets"]
                 except Exception:
-                    return i, 0
+                    return i, None                # not cached, so the next refresh tries again
             with ThreadPoolExecutor(8) as ex:
-                for i, n in ex.map(stat, todo):
-                    self.counts[i] = n
+                counts = {i: n for i, n in ex.map(stat, todo) if n is not None}
             with LOCK:
-                self.people, self.loaded = people, time.time()
+                for i in self.touched:            # keep what actions did meanwhile instead of the older snapshot
+                    if i in self.people:
+                        people[i] = self.people[i]
+                    else:
+                        people.pop(i, None)
+                self.counts.update(counts)
+                self.people, self.loaded, self.error = people, time.time(), None
+        except Exception as e:
+            self.error = f"Could not load people from Immich: {e}"[:300]
+            print(self.error, flush=True)
         finally:
             self.loading = False
+
+    def set_hidden(self, ids, hidden):
+        with LOCK:
+            for i in ids:
+                if i in self.people:
+                    self.people[i]["isHidden"] = hidden
+                self.touched.add(i)
+
+    def forget(self, i):
+        with LOCK:
+            self.people.pop(i, None); self.counts.pop(i, None); self.touched.add(i)
 
     def recount(self, *ids):
         for i in ids:
             try:
-                self.counts[i] = api("GET", f"/people/{i}/statistics")["assets"]
-                self.people[i] = api("GET", f"/people/{i}")
+                n, p = api("GET", f"/people/{i}/statistics")["assets"], api("GET", f"/people/{i}")
+                with LOCK:
+                    self.counts[i], self.people[i] = n, p
+                    self.touched.add(i)
             except urllib.error.HTTPError as e:
                 if e.code in (400, 404):          # merged away / gone
-                    self.people.pop(i, None); self.counts.pop(i, None)
+                    self.forget(i)
 
     def slim(self, p):
         return {"id": p["id"], "name": p["name"], "hidden": p["isHidden"], "count": self.counts.get(p["id"], 0)}
@@ -146,9 +168,7 @@ def push_undo(entry):
 # ---------- actions ----------
 def act_hide(ids, hidden=True, log=True):
     api("PUT", "/people", {"people": [{"id": i, "isHidden": hidden} for i in ids]})
-    for i in ids:
-        if i in PEOPLE.people:
-            PEOPLE.people[i]["isHidden"] = hidden
+    PEOPLE.set_hidden(ids, hidden)
     if log:
         push_undo({"type": "hide" if hidden else "unhide", "ids": ids})
 
@@ -172,7 +192,7 @@ def act_merge(src, target):
         raise RuntimeError(f"Immich could not merge these people ({r.get('error') or 'no result'})")
     push_undo({"type": "merge", "src": src, "target": target, "faces": faces, "srcName": srcp.get("name", ""),
                "srcCount": PEOPLE.counts.get(src, 0)})
-    PEOPLE.people.pop(src, None); PEOPLE.counts.pop(src, None)
+    PEOPLE.forget(src)
     PEOPLE.recount(target)
 
 
@@ -252,8 +272,9 @@ class H(BaseHTTPRequestHandler):
             if not key():
                 return self.send(401, {"error": "setup needed"})
             if u.path == "/api/queue":
-                if not PEOPLE.loaded:
-                    PEOPLE.refresh()
+                if not PEOPLE.loaded:                     # first count still running (or failed): the page polls
+                    threading.Thread(target=PEOPLE.refresh, daemon=True).start()
+                    return self.send(200, {"loading": True, "error": PEOPLE.error, "undo": len(load(UNDO, []))})
                 mn = int((qs.get("min") or ["1"])[0])
                 q = queue(mn)
                 with LOCK:
@@ -316,14 +337,15 @@ class H(BaseHTTPRequestHandler):
                 ids = [p["id"] for p in queue(1) if PEOPLE.counts.get(p["id"], 0) < int(b.get("below", 3))]
                 for n in range(0, len(ids), 200):
                     api("PUT", "/people", {"people": [{"id": i, "isHidden": True} for i in ids[n:n + 200]]})
-                for i in ids:
-                    PEOPLE.people[i]["isHidden"] = True
+                PEOPLE.set_hidden(ids, True)
                 push_undo({"type": "hide", "ids": ids})
                 return self.send(200, {"ok": True, "hidden": len(ids)})
             elif u.path == "/api/undo":
                 return self.send(200, undo())
             elif u.path == "/api/refresh":
                 PEOPLE.refresh(force=True)
+                if PEOPLE.error:
+                    return self.send(502, {"error": PEOPLE.error})
             else:
                 return self.send(404, {"error": "not found"})
             self.send(200, {"ok": True})

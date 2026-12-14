@@ -151,13 +151,19 @@ const photos = n => `${n} photo${n === 1 ? '' : 's'}`;
 async function start() {
   const s = await api('/api/status');
   if (s.setup) { $('#perms').textContent = s.needed.join(', '); $('#setupSheet').classList.add('open'); return; }
-  if (s.loading) {
-    $('#deck').innerHTML = '<div class="empty"><div class="spinner"></div><b>Counting photos for every person…</b>Takes about a minute the first time.</div>';
-  }
   await load();
 }
+let pollTimer;
 async function load() {
+  clearTimeout(pollTimer);
   const q = await api('/api/queue');
+  if (q.loading) {                       // first count still running: show progress and ask again
+    queue = []; current = null;
+    $('#deck').innerHTML = '<div class="empty"><div class="spinner"></div><b>Counting photos for every person…</b><span></span></div>';
+    $('#deck .empty span').textContent = q.error ? q.error + ' – retrying…' : 'Takes about a minute the first time.';
+    pollTimer = setTimeout(() => load().catch(e => toast('⚠️ ' + e.message)), q.error ? 5000 : 1500);
+    return;
+  }
   queue = q.next; undoCount = q.undo;
   $('#stats').textContent = `${q.total} to sort · ${q.named} named · ${q.small} in fewer than 3 photos`;
   $('#hiddenCount').textContent = q.hidden ? `(${q.hidden})` : '';
