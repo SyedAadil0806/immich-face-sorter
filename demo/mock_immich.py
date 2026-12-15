@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "2283"))
 DELAY = float(os.environ.get("MOCK_DELAY", "0"))
+OLD_IMMICH = os.environ.get("MOCK_IGNORE_CLOSEST") == "1"   # act like an Immich without closestPersonId
 MIN_FACES = int(os.environ.get("MOCK_MIN_FACES", "3"))   # Immich's "minimum faces" preference (default 3)
 rnd = random.Random(7)
 W, H = 800, 600
@@ -30,7 +31,7 @@ def new_person(name="", look=None):
     pid = str(uuid.UUID(int=rnd.getrandbits(128)))
     look = look or {"skin": rnd.choice(SKIN), "hair": rnd.choice(HAIR), "shirt": rnd.choice(SHIRT), "style": rnd.randint(0, 3),
                     "glasses": rnd.random() < 0.3}
-    people[pid] = {"id": pid, "name": name, "isHidden": False, "birthDate": None, "look": look}
+    people[pid] = {"id": pid, "name": name, "isHidden": False, "isFavorite": False, "birthDate": None, "look": look}
     return pid
 
 
@@ -77,6 +78,25 @@ for p in ids:                       # every person gets their own photos …
             assets[aid]["faces"].append(fid)
 
 
+people[ids[0]]["isFavorite"] = True     # Alex
+# Immich often splits one person into several: make the 3 most photographed strangers look like Maya, Omar and Lina
+for dup, orig in zip(sorted((p for p in ids if not people[p]["name"]), key=lambda p: -weight[p])[:3], ids[1:4]):
+    people[dup]["look"] = dict(people[orig]["look"])
+
+
+def embedding(p):
+    """Stand-in for a face embedding: the cartoon look, plus a little per-person noise (as two photos of the same
+    person never give identical embeddings)."""
+    lk, noise = p["look"], uuid.UUID(p["id"]).int
+    rgb = lambda h: [int(h[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+    return rgb(lk["skin"]) + rgb(lk["hair"]) + rgb(lk["shirt"]) + [lk["style"] / 3, float(lk["glasses"])] + \
+        [((noise >> (8 * i)) & 0xFF) / 255 * 0.05 for i in range(4)]
+
+
+def distance(a, b):
+    return sum((x - y) ** 2 for x, y in zip(embedding(a), embedding(b))) ** 0.5
+
+
 def face_box(f):
     r = f["r"]
     return {"id": f["id"], "imageWidth": W, "imageHeight": H, "boundingBoxX1": int(f["cx"] - r * 1.1), "boundingBoxY1": int(f["cy"] - r * 1.3),
@@ -117,8 +137,22 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         m = re.fullmatch(r"/api/people/([\w-]+)(/\w+)?", path)
         if method == "GET" and path == "/api/people":
-            ps = [pub(p) for p in people.values() if listed(p)]
-            return self.send(200, {"people": ps, "total": len(ps), "hasNextPage": False})
+            # same filters and order as person.repository.ts getAllForUser (v3.4.1)
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).items()}
+            flag = lambda k: None if k not in q else q[k] == "true"
+            ps = [p for p in people.values() if listed(p)
+                  and (flag("isFavorite") is None or p["isFavorite"] == flag("isFavorite"))
+                  and (flag("isHidden") is None or p["isHidden"] == flag("isHidden"))]
+            hidden = sum(p["isHidden"] for p in ps)
+            if not flag("withHidden") and flag("isHidden") is None:
+                ps = [p for p in ps if not p["isHidden"]]
+            close = None if OLD_IMMICH else people.get(q.get("closestPersonId", ""))
+            ps.sort(key=lambda p: (p["isHidden"], not p["isFavorite"], distance(p, close) if close else 0,
+                                   p["name"] == "", -face_count(p["id"]), p["name"]))
+            size, page = int(q.get("size", 500)), int(q.get("page", 1))
+            chunk = ps[(page - 1) * size: page * size]
+            return self.send(200, {"people": [pub(p) for p in chunk], "total": len(ps), "hidden": hidden,
+                                   "hasNextPage": page * size < len(ps)})
         if method == "POST" and path == "/api/people":
             pid = new_person(self.body().get("name", ""))
             return self.send(201, pub(people[pid]))
