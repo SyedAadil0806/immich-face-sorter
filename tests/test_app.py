@@ -30,8 +30,12 @@ class App:
                    DATA_DIR=self.data.name)
         self.app = subprocess.Popen([sys.executable, "-I", os.path.join(ROOT, "app", "server.py")], env=env,
                                     stdout=subprocess.DEVNULL)
-        self.wait(lambda: self.get("/health"))
-        self.wait(lambda: urllib.request.urlopen(f"http://127.0.0.1:{mp}/api/people", timeout=2))
+        try:
+            self.wait(lambda: self.get("/health"))
+            self.wait(lambda: urllib.request.urlopen(f"http://127.0.0.1:{mp}/api/people", timeout=2))
+        except BaseException:                     # don't leave the other process running if one didn't start
+            self.close()
+            raise
 
     @staticmethod
     def wait(fn, timeout=20):
@@ -103,8 +107,9 @@ class App:
 
     def close(self):
         for p in (self.app, self.mock):
-            p.terminate()
-            p.wait(10)
+            if p.poll() is None:
+                p.terminate()
+                p.wait(10)
         self.data.cleanup()
 
 
@@ -216,6 +221,13 @@ class FaceSorterTest(unittest.TestCase):
         self.assertEqual(self.a.post("/api/undo")["undone"], "hide")  # the older step still works
         self.assertFalse(self.a.person(a)["hidden"])
         self.assertEqual(self.a.post("/api/undo")["undone"], None)
+
+    def test_undo_keeps_the_step_when_immich_is_unreachable(self):
+        self.a.post("/api/hide", {"ids": [self.q["next"][0]["id"]]})
+        self.a.mock.terminate(); self.a.mock.wait(10)
+        code, _ = self.a.req("/api/undo", {})
+        self.assertGreaterEqual(code, 500)
+        self.assertEqual(self.a.get("/api/queue")["undo"], 1)
 
     def test_bad_threshold(self):
         self.assertEqual(self.a.req("/api/hide-small", {"below": 1000})[0], 400)
