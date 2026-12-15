@@ -21,11 +21,12 @@ After importing a big photo library, Immich finds hundreds (often thousands) of 
 
 - **Most-photographed people first**, so the people who matter get sorted first.
 - **Name or merge in one step**: as you type, existing people show up with their face icon, so you can tell apart two people with the same name. Tap one to merge.
+- **"Most similar faces"**: before you type, the name sheet lists the 3 named people Immich's face recognition ranks closest to this face (`GET /people?closestPersonId=`), so a person Immich split in two is one tap from being merged back. It's a ranking, not a verdict – always check the face.
 - **Duplicate-name warning** before creating a second "Sara".
 - **Sample strip**: each card shows up to 6 more faces of that person, so you can spot a wrong grouping before you name it.
 - **Real undo**, including merges: Face Sorter remembers exactly which faces moved and splits them back out.
 - **Rejected tab**: everyone you swiped left, restorable with a tap.
-- **"Hide everyone in fewer than 3 photos"**: clears hundreds of background strangers at once (undoable too).
+- **"Hide everyone in fewer than 3 / 5 / 10 photos"**: clears background strangers at once, shows how many first, re-checks their photo count right before hiding, and one Undo brings them all back. (Immich itself already leaves out unnamed people with fewer than 3 faces – its *minimum faces* setting – so on a default install the 5 and 10 buttons are the useful ones.)
 - **Optional birthday** when naming.
 - Works great on a phone (add it to your home screen – it's a PWA), plus arrow keys on desktop.
 
@@ -70,7 +71,7 @@ phone browser ──► Face Sorter (Python stdlib, ~430 lines) ──► Immich
 - **Hide** = Immich's own "hide person" (`PUT /people`), so nothing is ever deleted.
 - **Merge undo**: before merging, the IDs of all the faces being moved are saved. Undo creates a new person and moves exactly those faces back (`PUT /faces/{new person id}` with each face id).
 - Face crops in the sample strip are cut out of Immich's preview images with CSS using the face bounding boxes – no image processing on the server.
-- The undo history (last 100 actions) and skip list live in `data/`.
+- The undo history (last 100 actions) and skip list live in `data/`. If a step can't be undone any more (say the person was merged in Immich meanwhile), Undo says so and skips it instead of getting stuck.
 
 ### Tests
 
@@ -78,7 +79,7 @@ phone browser ──► Face Sorter (Python stdlib, ~430 lines) ──► Immich
 python3 -m unittest discover -s tests -v
 ```
 
-They start `demo/mock_immich.py` and the real server on free ports and run through sorting, merging, undo and the input checks. The mock follows Immich v3.4's API where Face Sorter depends on it (faces come from `GET /faces?id=<asset>`, `PUT /faces/{person id}` moves a face).
+They start `demo/mock_immich.py` and the real server on free ports and run through sorting, merging, undo and the input checks. The mock follows Immich v3.4's API where Face Sorter depends on it (faces come from `GET /faces?id=<asset>`, `PUT /faces/{person id}` moves a face, `GET /people` leaves out unnamed people below the *minimum faces* setting – `MOCK_MIN_FACES`, default 3).
 
 ## Security
 

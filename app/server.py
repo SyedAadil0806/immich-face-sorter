@@ -22,6 +22,7 @@ HOST = os.environ.get("HOST", "0.0.0.0")
 DATA = os.environ.get("DATA_DIR", "/data")
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 CONFIG, UNDO, SKIPS = (os.path.join(DATA, f) for f in ("config.json", "undo.json", "skipped.json"))
+SMALL = (3, 5, 10)                                # "hide everyone in fewer than N photos" choices
 NEEDED = ["person.read", "person.create", "person.update", "person.merge", "person.statistics",
           "face.read", "face.update", "asset.read", "asset.view"]
 LOCK = threading.RLock()
@@ -30,6 +31,10 @@ UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-
 
 class BadRequest(ValueError):
     pass
+
+
+class Refused(RuntimeError):
+    """Immich answered, but said no (e.g. the person no longer exists): trying again won't help."""
 
 
 def uid(x):
@@ -141,6 +146,7 @@ class People:
             self.people.pop(i, None); self.counts.pop(i, None); self.touched.add(i)
 
     def recount(self, *ids):
+        """Re-read people after a change. Best effort: the change itself already happened in Immich."""
         for i in ids:
             try:
                 n, p = api("GET", f"/people/{i}/statistics")["assets"], api("GET", f"/people/{i}")
@@ -150,6 +156,21 @@ class People:
             except urllib.error.HTTPError as e:
                 if e.code in (400, 404):          # merged away / gone
                     self.forget(i)
+            except Exception as e:
+                print(f"recount {i}: {e}", flush=True)
+
+    def count_now(self, ids):
+        """Fresh photo counts (the cache only counts people it hasn't seen before). Missing = couldn't ask."""
+        def stat(i):
+            try:
+                return i, api("GET", f"/people/{i}/statistics")["assets"]
+            except Exception:
+                return i, None
+        with ThreadPoolExecutor(8) as ex:
+            got = {i: n for i, n in ex.map(stat, ids) if n is not None}
+        with LOCK:
+            self.counts.update(got)
+        return got
 
     def slim(self, p):
         return {"id": p["id"], "name": p["name"], "hidden": p["isHidden"], "count": self.counts.get(p["id"], 0)}
@@ -188,6 +209,29 @@ def faces_of(person_id, limit):
         return [f for fs in ex.map(boxes, assets[:limit]) for f in fs]
 
 
+def similar(pid, want=3, pages=3):
+    """Named people whose face looks most like this one, best first ("looks similar" in the name sheet).
+
+    GET /people?closestPersonId= sorts by face-embedding distance, but only after hidden-ness and favourites, and
+    it returns no distance. So: ask for non-favourites only, keep the named ones, and trust the order only if the
+    person itself comes first (distance 0). An Immich that ignores the parameter fails that check, so we show
+    nothing rather than random people labelled "looks similar"."""
+    named, first, page = [], None, 1
+    while page <= pages and len(named) < want:
+        r = api("GET", f"/people?closestPersonId={pid}&isFavorite=false&size=100&page={page}")
+        for p in r["people"]:
+            first = first or p["id"]
+            if p["name"] and p["id"] != pid:
+                named.append(p["id"])
+        if not r.get("hasNextPage"):
+            break
+        page += 1
+    if first != pid:
+        return []
+    with LOCK:
+        return [PEOPLE.slim(PEOPLE.people[i]) for i in named[:want] if i in PEOPLE.people]
+
+
 def push_undo(entry):
     with LOCK:
         u = load(UNDO, [])
@@ -203,7 +247,7 @@ def act_hide(ids, hidden=True, log=True):
         res = api("PUT", "/people", {"people": [{"id": i, "isHidden": hidden} for i in ids[n:n + 200]]}) or []
         done += [r["id"] for r in res if r.get("success")]
     if not done:
-        raise RuntimeError(f"Immich did not {'hide' if hidden else 'unhide'} anyone")
+        raise Refused(f"Immich did not {'hide' if hidden else 'unhide'} anyone")
     PEOPLE.set_hidden(done, hidden)
     if log:
         push_undo({"type": "hide" if hidden else "unhide", "ids": done})
@@ -242,20 +286,27 @@ def undo():
         save(UNDO, u)
     try:
         return undo_entry(e)
-    except Exception:                                            # Immich refused: keep the entry so Undo can be retried
-        with LOCK:
+    except Exception as x:
+        if permanent(x):                                         # can never work (e.g. person gone): drop the step,
+            return {"undone": None, "dropped": e["type"], "error": str(x)[:200]}   # or it blocks every older one
+        with LOCK:                                               # Immich unreachable / timeout: keep it for a retry
             u = load(UNDO, [])
             u.append(e)
             save(UNDO, u[-100:])
         raise
 
 
+def permanent(x):
+    if isinstance(x, (Refused, BadRequest)):
+        return True
+    return isinstance(x, urllib.error.HTTPError) and x.code in (400, 404, 409, 410, 422)
+
+
 def undo_entry(e):
     t = e["type"]
-    if t in ("hide", "unhide"):
-        act_hide(e["ids"], hidden=(t == "unhide"), log=False)
-        PEOPLE.recount(*e["ids"])
-        return {"undone": t, "ids": e["ids"]}
+    if t in ("hide", "unhide"):                                  # (counts don't change, so no recount)
+        done = act_hide(e["ids"], hidden=(t == "unhide"), log=False)
+        return {"undone": t, "ids": done, "failed": len(e["ids"]) - len(done)}
     if t == "name":
         api("PUT", f"/people/{e['id']}", {"name": e["oldName"], "birthDate": e.get("oldBirth")})   # also restores an old birthday
         PEOPLE.recount(e["id"])
@@ -279,6 +330,12 @@ def undo_entry(e):
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"                 # keep-alive: a card loads ~8 images, saves a handshake for each
     timeout = 60                                  # ... and idle connections don't hold a thread forever
+
+    def handle(self):
+        try:
+            super().handle()
+        except ConnectionError:                   # browser dropped an idle keep-alive connection: nothing to log
+            pass
 
     def send(self, code, data, ctype="application/json", cache=None):
         body = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False).encode()
@@ -339,8 +396,8 @@ class H(BaseHTTPRequestHandler):
                 with LOCK:
                     named = sum(1 for p in PEOPLE.people.values() if p["name"] and not p["isHidden"])
                     hidden = sum(1 for p in PEOPLE.people.values() if p["isHidden"])
-                small = sum(1 for p in q if PEOPLE.counts.get(p["id"], 0) < 3)
-                return self.send(200, {"total": len(q), "named": named, "hidden": hidden, "small": small,
+                small = {n: sum(1 for p in q if PEOPLE.counts.get(p["id"], 0) < n) for n in SMALL}
+                return self.send(200, {"total": len(q), "named": named, "hidden": hidden, "small": small[3], "smallBy": small,
                                        "undo": len(load(UNDO, [])), "next": [PEOPLE.slim(p) for p in q[:5]]})
             if u.path == "/api/named":
                 with LOCK:
@@ -350,6 +407,14 @@ class H(BaseHTTPRequestHandler):
                 with LOCK:
                     ps = [PEOPLE.slim(p) for p in PEOPLE.people.values() if p["isHidden"]]
                 return self.send(200, sorted(ps, key=lambda p: -p["count"]))
+            if u.path.startswith("/api/similar/"):
+                try:
+                    return self.send(200, similar(uid(u.path[len("/api/similar/"):])))
+                except BadRequest:
+                    raise
+                except Exception as e:                    # optional extra: never break naming over it
+                    print(f"similar: {e}", flush=True)
+                    return self.send(200, [])
             if u.path.startswith("/api/faces/"):
                 return self.send(200, faces_of(uid(u.path[len("/api/faces/"):]), 6))
             if u.path.startswith("/img/person/"):
@@ -411,7 +476,12 @@ class H(BaseHTTPRequestHandler):
                     s = [x for x in load(SKIPS, []) if x != i] + [i]
                     save(SKIPS, s[-2000:])
             elif u.path == "/api/hide-small":
-                ids = [p["id"] for p in queue(1) if PEOPLE.counts.get(p["id"], 0) < int(b.get("below", 3))]
+                below = b.get("below", 3)
+                if below not in SMALL:
+                    raise BadRequest(f"below must be one of {SMALL}")
+                cand = [p["id"] for p in queue(1) if PEOPLE.counts.get(p["id"], 0) < below]
+                fresh = PEOPLE.count_now(cand)            # someone may have more photos by now: don't hide them
+                ids = [i for i in cand if fresh.get(i, below) < below]
                 if not ids:                               # nothing to hide: don't add an empty undo step
                     return self.send(200, {"ok": True, "hidden": 0})
                 return self.send(200, {"ok": True, "hidden": len(act_hide(ids, True))})
