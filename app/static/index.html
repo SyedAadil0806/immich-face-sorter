@@ -306,7 +306,13 @@ $('#yesBtn').onclick = () => decide('yes');
 $('#skipBtn').onclick = () => decide('skip');
 $('#undoBtn').onclick = async () => {
   if (busy) return; busy = true;
-  try { const r = await api('/api/undo', {}); toast(!r.undone ? 'Nothing to undo' : r.failed ? `↩️ Undone, but ${r.failed} face${r.failed === 1 ? '' : 's'} could not be moved back` : '↩️ Undone'); } catch (e) { toast('⚠️ ' + e.message); }
+  try {
+    const r = await api('/api/undo', {});
+    const what = r.undone === 'merge' ? 'face' : 'person', whats = r.undone === 'merge' ? 'faces' : 'people';
+    toast(r.dropped ? `⚠️ Couldn't undo that step (${r.error}) – skipped it, press Undo again for the one before`
+      : !r.undone ? 'Nothing to undo'
+      : r.failed ? `↩️ Undone, but ${r.failed} ${r.failed === 1 ? what : whats} could not be changed back` : '↩️ Undone');
+  } catch (e) { toast('⚠️ ' + e.message); }
   await reload(); if (document.querySelector('.tab.on').dataset.tab === 'rejected') showRejected();
 };
 $('#menuBtn').onclick = () => $('#menuSheet').classList.add('open');

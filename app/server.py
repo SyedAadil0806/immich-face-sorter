@@ -32,6 +32,10 @@ class BadRequest(ValueError):
     pass
 
 
+class Refused(RuntimeError):
+    """Immich answered, but said no (e.g. the person no longer exists): trying again won't help."""
+
+
 def uid(x):
     """Ids end up in Immich URLs, so only let real UUIDs through."""
     if not isinstance(x, str) or not UUID.fullmatch(x):
@@ -141,6 +145,7 @@ class People:
             self.people.pop(i, None); self.counts.pop(i, None); self.touched.add(i)
 
     def recount(self, *ids):
+        """Re-read people after a change. Best effort: the change itself already happened in Immich."""
         for i in ids:
             try:
                 n, p = api("GET", f"/people/{i}/statistics")["assets"], api("GET", f"/people/{i}")
@@ -150,6 +155,21 @@ class People:
             except urllib.error.HTTPError as e:
                 if e.code in (400, 404):          # merged away / gone
                     self.forget(i)
+            except Exception as e:
+                print(f"recount {i}: {e}", flush=True)
+
+    def count_now(self, ids):
+        """Fresh photo counts (the cache only counts people it hasn't seen before). Missing = couldn't ask."""
+        def stat(i):
+            try:
+                return i, api("GET", f"/people/{i}/statistics")["assets"]
+            except Exception:
+                return i, None
+        with ThreadPoolExecutor(8) as ex:
+            got = {i: n for i, n in ex.map(stat, ids) if n is not None}
+        with LOCK:
+            self.counts.update(got)
+        return got
 
     def slim(self, p):
         return {"id": p["id"], "name": p["name"], "hidden": p["isHidden"], "count": self.counts.get(p["id"], 0)}
@@ -203,7 +223,7 @@ def act_hide(ids, hidden=True, log=True):
         res = api("PUT", "/people", {"people": [{"id": i, "isHidden": hidden} for i in ids[n:n + 200]]}) or []
         done += [r["id"] for r in res if r.get("success")]
     if not done:
-        raise RuntimeError(f"Immich did not {'hide' if hidden else 'unhide'} anyone")
+        raise Refused(f"Immich did not {'hide' if hidden else 'unhide'} anyone")
     PEOPLE.set_hidden(done, hidden)
     if log:
         push_undo({"type": "hide" if hidden else "unhide", "ids": done})
@@ -242,20 +262,27 @@ def undo():
         save(UNDO, u)
     try:
         return undo_entry(e)
-    except Exception:                                            # Immich refused: keep the entry so Undo can be retried
-        with LOCK:
+    except Exception as x:
+        if permanent(x):                                         # can never work (e.g. person gone): drop the step,
+            return {"undone": None, "dropped": e["type"], "error": str(x)[:200]}   # or it blocks every older one
+        with LOCK:                                               # Immich unreachable / timeout: keep it for a retry
             u = load(UNDO, [])
             u.append(e)
             save(UNDO, u[-100:])
         raise
 
 
+def permanent(x):
+    if isinstance(x, (Refused, BadRequest)):
+        return True
+    return isinstance(x, urllib.error.HTTPError) and x.code in (400, 404, 409, 410, 422)
+
+
 def undo_entry(e):
     t = e["type"]
-    if t in ("hide", "unhide"):
-        act_hide(e["ids"], hidden=(t == "unhide"), log=False)
-        PEOPLE.recount(*e["ids"])
-        return {"undone": t, "ids": e["ids"]}
+    if t in ("hide", "unhide"):                                  # (counts don't change, so no recount)
+        done = act_hide(e["ids"], hidden=(t == "unhide"), log=False)
+        return {"undone": t, "ids": done, "failed": len(e["ids"]) - len(done)}
     if t == "name":
         api("PUT", f"/people/{e['id']}", {"name": e["oldName"], "birthDate": e.get("oldBirth")})   # also restores an old birthday
         PEOPLE.recount(e["id"])

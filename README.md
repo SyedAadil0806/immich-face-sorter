@@ -70,7 +70,7 @@ phone browser ──► Face Sorter (Python stdlib, ~430 lines) ──► Immich
 - **Hide** = Immich's own "hide person" (`PUT /people`), so nothing is ever deleted.
 - **Merge undo**: before merging, the IDs of all the faces being moved are saved. Undo creates a new person and moves exactly those faces back (`PUT /faces/{new person id}` with each face id).
 - Face crops in the sample strip are cut out of Immich's preview images with CSS using the face bounding boxes – no image processing on the server.
-- The undo history (last 100 actions) and skip list live in `data/`.
+- The undo history (last 100 actions) and skip list live in `data/`. If a step can't be undone any more (say the person was merged in Immich meanwhile), Undo says so and skips it instead of getting stuck.
 
 ### Tests
 
