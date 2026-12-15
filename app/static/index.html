@@ -260,20 +260,34 @@ async function decide(dir, el) {
 }
 
 // ---------- naming ----------
+let similar = [];
 function openName() {
-  $('#namePic').src = '/img/person/' + current.id;
+  const id = current.id;
+  $('#namePic').src = '/img/person/' + id;
   $('#nameInput').value = ''; $('#birthInput').value = ''; $('#dupWarn').hidden = true; confirmDup = false;
-  suggest(''); $('#nameSheet').classList.add('open');
+  similar = []; suggest(''); $('#nameSheet').classList.add('open');
   setTimeout(() => $('#nameInput').focus(), 50);
+  // named people whose face looks most like this one (Immich's face similarity); only shown before typing
+  api('/api/similar/' + id).then(list => {
+    if (!current || current.id !== id || !$('#nameSheet').classList.contains('open')) return;   // late reply for another face
+    similar = list.filter(s => named.some(p => p.id === s.id));
+    if (!$('#nameInput').value.trim()) suggest('');
+  }).catch(() => {});
 }
+const row = (p, q) => `<button class="row${p.name.toLowerCase() === q ? ' match' : ''}" data-id="${p.id}">
+      <img src="/img/person/${p.id}" loading="lazy" alt=""><span>${esc(p.name)}<small>${photos(p.count)}${p.hidden ? ' · hidden' : ''}</small></span></button>`;
 function suggest(t) {
   const q = t.trim().toLowerCase();
-  const hits = q ? named.filter(p => p.name.toLowerCase().includes(q))
-    .sort((a, b) => (b.name.toLowerCase().startsWith(q) - a.name.toLowerCase().startsWith(q)) || b.count - a.count).slice(0, 30)
-    : named.slice().sort((a, b) => b.count - a.count).slice(0, 12);
-  $('#suggest').innerHTML = hits.map(p => `<button class="row${p.name.toLowerCase() === q ? ' match' : ''}" data-id="${p.id}">
-      <img src="/img/person/${p.id}" loading="lazy" alt=""><span>${esc(p.name)}<small>${photos(p.count)}${p.hidden ? ' · hidden' : ''}</small></span></button>`).join('')
-    || (q ? '<p class="hint">No one with that name yet – Save creates a new person.</p>' : '');
+  if (q) {
+    const hits = named.filter(p => p.name.toLowerCase().includes(q))
+      .sort((a, b) => (b.name.toLowerCase().startsWith(q) - a.name.toLowerCase().startsWith(q)) || b.count - a.count).slice(0, 30);
+    $('#suggest').innerHTML = hits.map(p => row(p, q)).join('') || '<p class="hint">No one with that name yet – Save creates a new person.</p>';
+  } else {
+    const top = named.filter(p => !similar.some(s => s.id === p.id)).sort((a, b) => b.count - a.count).slice(0, 12);
+    $('#suggest').innerHTML = similar.length
+      ? '<p class="hint">Most similar faces</p>' + similar.map(p => row(p, q)).join('') + '<p class="hint">Most photos</p>' + top.map(p => row(p, q)).join('')
+      : top.map(p => row(p, q)).join('');
+  }
   $('#dupWarn').hidden = true;
 }
 $('#nameInput').addEventListener('input', e => suggest(e.target.value));

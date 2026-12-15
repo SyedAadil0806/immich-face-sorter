@@ -209,6 +209,29 @@ def faces_of(person_id, limit):
         return [f for fs in ex.map(boxes, assets[:limit]) for f in fs]
 
 
+def similar(pid, want=3, pages=3):
+    """Named people whose face looks most like this one, best first ("looks similar" in the name sheet).
+
+    GET /people?closestPersonId= sorts by face-embedding distance, but only after hidden-ness and favourites, and
+    it returns no distance. So: ask for non-favourites only, keep the named ones, and trust the order only if the
+    person itself comes first (distance 0). An Immich that ignores the parameter fails that check, so we show
+    nothing rather than random people labelled "looks similar"."""
+    named, first, page = [], None, 1
+    while page <= pages and len(named) < want:
+        r = api("GET", f"/people?closestPersonId={pid}&isFavorite=false&size=100&page={page}")
+        for p in r["people"]:
+            first = first or p["id"]
+            if p["name"] and p["id"] != pid:
+                named.append(p["id"])
+        if not r.get("hasNextPage"):
+            break
+        page += 1
+    if first != pid:
+        return []
+    with LOCK:
+        return [PEOPLE.slim(PEOPLE.people[i]) for i in named[:want] if i in PEOPLE.people]
+
+
 def push_undo(entry):
     with LOCK:
         u = load(UNDO, [])
@@ -384,6 +407,14 @@ class H(BaseHTTPRequestHandler):
                 with LOCK:
                     ps = [PEOPLE.slim(p) for p in PEOPLE.people.values() if p["isHidden"]]
                 return self.send(200, sorted(ps, key=lambda p: -p["count"]))
+            if u.path.startswith("/api/similar/"):
+                try:
+                    return self.send(200, similar(uid(u.path[len("/api/similar/"):])))
+                except BadRequest:
+                    raise
+                except Exception as e:                    # optional extra: never break naming over it
+                    print(f"similar: {e}", flush=True)
+                    return self.send(200, [])
             if u.path.startswith("/api/faces/"):
                 return self.send(200, faces_of(uid(u.path[len("/api/faces/"):]), 6))
             if u.path.startswith("/img/person/"):

@@ -19,11 +19,11 @@ def free_port():
 class App:
     """One mock Immich + one Face Sorter with a fresh data dir."""
 
-    def __init__(self, mock_delay=0):
+    def __init__(self, mock_delay=0, **mock_env):
         self.data = tempfile.TemporaryDirectory()
         self.mock_port = mp = free_port()
         self.port = free_port()
-        env = dict(os.environ, PORT=str(mp), MOCK_DELAY=str(mock_delay))
+        env = dict(os.environ, PORT=str(mp), MOCK_DELAY=str(mock_delay), **mock_env)
         self.mock = subprocess.Popen([sys.executable, "-I", os.path.join(ROOT, "demo", "mock_immich.py")], env=env,
                                      stdout=subprocess.DEVNULL)
         env = dict(os.environ, IMMICH_URL=f"http://127.0.0.1:{mp}", PORT=str(self.port), HOST="127.0.0.1",
@@ -229,6 +229,16 @@ class FaceSorterTest(unittest.TestCase):
         self.assertGreaterEqual(code, 500)
         self.assertEqual(self.a.get("/api/queue")["undo"], 1)
 
+    def test_looks_similar_finds_the_duplicate(self):
+        # the demo's 3 most photographed strangers are Maya, Omar and Lina split off by face recognition
+        names = [self.a.get(f"/api/similar/{p['id']}")[0]["name"] for p in self.q["next"][:3]]
+        self.assertEqual(sorted(names), ["Lina", "Maya", "Omar"])
+        for p in self.q["next"][:5]:
+            sim = self.a.get(f"/api/similar/{p['id']}")
+            self.assertTrue(sim and all(s["name"] for s in sim))
+            self.assertNotIn("Alex", [s["name"] for s in sim])           # favourites are ranked apart: left out
+        self.assertEqual(self.a.req("/api/similar/not-an-id")[0], 400)
+
     def test_bad_threshold(self):
         self.assertEqual(self.a.req("/api/hide-small", {"below": 1000})[0], 400)
 
@@ -246,6 +256,14 @@ class FaceSorterTest(unittest.TestCase):
             self.assertEqual(self.a.req(path, body)[0], 400, (path, body))
         self.assertEqual(self.a.req("/img/person/..%2F..%2Fserver-info")[0], 400)
         self.assertEqual(self.a.req(f"/img/person/{pid}")[0], 200)
+
+
+class OldImmichTest(unittest.TestCase):
+    def test_no_similar_suggestions_when_closest_person_is_ignored(self):
+        a = App(MOCK_IGNORE_CLOSEST="1")
+        self.addCleanup(a.close)
+        q = a.setup()
+        self.assertEqual(a.get(f"/api/similar/{q['next'][0]['id']}"), [])
 
 
 class FirstLoadTest(unittest.TestCase):

@@ -21,6 +21,7 @@ After importing a big photo library, Immich finds hundreds (often thousands) of 
 
 - **Most-photographed people first**, so the people who matter get sorted first.
 - **Name or merge in one step**: as you type, existing people show up with their face icon, so you can tell apart two people with the same name. Tap one to merge.
+- **"Most similar faces"**: before you type, the name sheet lists the 3 named people Immich's face recognition ranks closest to this face (`GET /people?closestPersonId=`), so a person Immich split in two is one tap from being merged back. It's a ranking, not a verdict – always check the face.
 - **Duplicate-name warning** before creating a second "Sara".
 - **Sample strip**: each card shows up to 6 more faces of that person, so you can spot a wrong grouping before you name it.
 - **Real undo**, including merges: Face Sorter remembers exactly which faces moved and splits them back out.
