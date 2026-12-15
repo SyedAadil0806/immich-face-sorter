@@ -57,6 +57,7 @@
   .btn { flex:1; padding:13px; border-radius:12px; border:0; font-size:16px; font-weight:600; background:var(--line); color:var(--text); }
   .btn.primary { background:var(--accent); color:#0b1a33; }
   .btn.danger { background:var(--no); color:#fff; }
+  .btn:disabled { opacity:.4; }
   .hint { color:var(--dim); font-size:13px; margin:0; }
   .warn { color:#ffb74d; font-size:14px; margin:0; }
   details summary { color:var(--dim); font-size:14px; }
@@ -112,8 +113,8 @@
 <div class="sheet" id="menuSheet">
   <div class="panel">
     <h2>Menu</h2>
-    <button class="btn danger" id="hideSmall">Hide everyone in fewer than 3 photos</button>
-    <p class="hint">Mostly strangers in the background. They go to Rejected and can be brought back. Undo works too.</p>
+    <p class="hint">Hide everyone in fewer than … photos – mostly strangers in the background. They go to Rejected and can be brought back; one Undo brings them all back.</p>
+    <div id="hideSmall" class="list" style="flex:none"></div>
     <button class="btn" id="refreshBtn">Reload people from Immich</button>
     <button class="btn" id="menuClose">Close</button>
   </div>
@@ -165,7 +166,9 @@ async function load() {
     return;
   }
   queue = q.next; undoCount = q.undo;
-  $('#stats').textContent = `${q.total} to sort · ${q.named} named · ${q.small} in fewer than 3 photos`;
+  $('#stats').textContent = `${q.total} to sort · ${q.named} named`;
+  $('#hideSmall').innerHTML = Object.entries(q.smallBy || {}).map(([n, c]) =>
+    `<button class="btn danger" data-below="${+n}"${c ? '' : ' disabled'}>Fewer than ${+n} photos · ${c} ${c === 1 ? 'person' : 'people'}</button>`).join('');
   $('#hiddenCount').textContent = q.hidden ? `(${q.hidden})` : '';
   $('#undoBtn').disabled = !undoCount;
   named = await api('/api/named');
@@ -306,7 +309,13 @@ $('#yesBtn').onclick = () => decide('yes');
 $('#skipBtn').onclick = () => decide('skip');
 $('#undoBtn').onclick = async () => {
   if (busy) return; busy = true;
-  try { const r = await api('/api/undo', {}); toast(!r.undone ? 'Nothing to undo' : r.failed ? `↩️ Undone, but ${r.failed} face${r.failed === 1 ? '' : 's'} could not be moved back` : '↩️ Undone'); } catch (e) { toast('⚠️ ' + e.message); }
+  try {
+    const r = await api('/api/undo', {});
+    const what = r.undone === 'merge' ? 'face' : 'person', whats = r.undone === 'merge' ? 'faces' : 'people';
+    toast(r.dropped ? `⚠️ Couldn't undo that step (${r.error}) – skipped it, press Undo again for the one before`
+      : !r.undone ? 'Nothing to undo'
+      : r.failed ? `↩️ Undone, but ${r.failed} ${r.failed === 1 ? what : whats} could not be changed back` : '↩️ Undone');
+  } catch (e) { toast('⚠️ ' + e.message); }
   await reload(); if (document.querySelector('.tab.on').dataset.tab === 'rejected') showRejected();
 };
 $('#menuBtn').onclick = () => $('#menuSheet').classList.add('open');
@@ -315,9 +324,10 @@ $('#refreshBtn').onclick = async () => {
   $('#menuSheet').classList.remove('open'); toast('Reloading…');
   try { await api('/api/refresh', {}); await load(); toast('Up to date'); } catch (e) { toast('⚠️ ' + e.message); }
 };
-$('#hideSmall').onclick = async () => {
+$('#hideSmall').onclick = async e => {
+  const b = e.target.closest('button'); if (!b || b.disabled || busy) return;
   $('#menuSheet').classList.remove('open'); busy = true; toast('Hiding…');
-  try { const r = await api('/api/hide-small', { below: 3 }); toast(`👈 Hid ${r.hidden} people (Undo brings them all back)`); } catch (e) { toast('⚠️ ' + e.message); }
+  try { const r = await api('/api/hide-small', { below: +b.dataset.below }); toast(`👈 Hid ${r.hidden} ${r.hidden === 1 ? 'person' : 'people'} (Undo brings them all back)`); } catch (err) { toast('⚠️ ' + err.message); }
   await reload();
 };
 document.querySelectorAll('.sheet').forEach(s => s.addEventListener('click', e => { if (e.target === s && s.id !== 'setupSheet') s.classList.remove('open'); }));
@@ -351,9 +361,10 @@ $('#setupSave').onclick = async () => {
 
 // keyboard (for desktop)
 document.addEventListener('keydown', e => {
-  if (document.querySelector('.sheet.open')) return;
+  if (document.querySelector('.sheet.open') || e.repeat) return;   // a held key must not sort card after card
+  if ((e.ctrlKey || e.metaKey) && e.key === 'z') return $('#undoBtn').click();
+  if (document.querySelector('.tab.on').dataset.tab !== 'sort') return;   // no hidden card to act on in Rejected
   if (e.key === 'ArrowLeft') decide('no'); if (e.key === 'ArrowRight') decide('yes'); if (e.key === 'ArrowUp') decide('skip');
-  if ((e.ctrlKey || e.metaKey) && e.key === 'z') $('#undoBtn').click();
 });
 start().catch(e => toast('⚠️ ' + e.message));
 </script>

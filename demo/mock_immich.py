@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "2283"))
 DELAY = float(os.environ.get("MOCK_DELAY", "0"))
+MIN_FACES = int(os.environ.get("MOCK_MIN_FACES", "3"))   # Immich's "minimum faces" preference (default 3)
 rnd = random.Random(7)
 W, H = 800, 600
 
@@ -86,6 +87,15 @@ def pub(p):
     return {k: v for k, v in p.items() if k != "look"}
 
 
+def face_count(pid):
+    return sum(1 for f in faces.values() if f["person"] == pid)
+
+
+def listed(p):
+    """GET /people leaves out unnamed people with fewer faces than the user's minimum (person.repository.ts)."""
+    return p["name"] or face_count(p["id"]) >= MIN_FACES
+
+
 def count(pid):
     return len({f["assetId"] for f in faces.values() if f["person"] == pid})
 
@@ -107,7 +117,8 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         m = re.fullmatch(r"/api/people/([\w-]+)(/\w+)?", path)
         if method == "GET" and path == "/api/people":
-            return self.send(200, {"people": [pub(p) for p in people.values()], "total": len(people), "hasNextPage": False})
+            ps = [pub(p) for p in people.values() if listed(p)]
+            return self.send(200, {"people": ps, "total": len(ps), "hasNextPage": False})
         if method == "POST" and path == "/api/people":
             pid = new_person(self.body().get("name", ""))
             return self.send(201, pub(people[pid]))
