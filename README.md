@@ -25,7 +25,7 @@ After importing a big photo library, Immich finds hundreds (often thousands) of 
 - **Sample strip**: each card shows up to 6 more faces of that person, so you can spot a wrong grouping before you name it.
 - **Real undo**, including merges: Face Sorter remembers exactly which faces moved and splits them back out.
 - **Rejected tab**: everyone you swiped left, restorable with a tap.
-- **"Hide everyone in fewer than 3 photos"**: clears hundreds of background strangers at once (undoable too).
+- **"Hide everyone in fewer than 3 / 5 / 10 photos"**: clears background strangers at once, shows how many first, re-checks their photo count right before hiding, and one Undo brings them all back. (Immich itself already leaves out unnamed people with fewer than 3 faces – its *minimum faces* setting – so on a default install the 5 and 10 buttons are the useful ones.)
 - **Optional birthday** when naming.
 - Works great on a phone (add it to your home screen – it's a PWA), plus arrow keys on desktop.
 
@@ -78,7 +78,7 @@ phone browser ──► Face Sorter (Python stdlib, ~430 lines) ──► Immich
 python3 -m unittest discover -s tests -v
 ```
 
-They start `demo/mock_immich.py` and the real server on free ports and run through sorting, merging, undo and the input checks. The mock follows Immich v3.4's API where Face Sorter depends on it (faces come from `GET /faces?id=<asset>`, `PUT /faces/{person id}` moves a face).
+They start `demo/mock_immich.py` and the real server on free ports and run through sorting, merging, undo and the input checks. The mock follows Immich v3.4's API where Face Sorter depends on it (faces come from `GET /faces?id=<asset>`, `PUT /faces/{person id}` moves a face, `GET /people` leaves out unnamed people below the *minimum faces* setting – `MOCK_MIN_FACES`, default 3).
 
 ## Security
 

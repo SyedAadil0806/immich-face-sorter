@@ -22,6 +22,7 @@ HOST = os.environ.get("HOST", "0.0.0.0")
 DATA = os.environ.get("DATA_DIR", "/data")
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 CONFIG, UNDO, SKIPS = (os.path.join(DATA, f) for f in ("config.json", "undo.json", "skipped.json"))
+SMALL = (3, 5, 10)                                # "hide everyone in fewer than N photos" choices
 NEEDED = ["person.read", "person.create", "person.update", "person.merge", "person.statistics",
           "face.read", "face.update", "asset.read", "asset.view"]
 LOCK = threading.RLock()
@@ -366,8 +367,8 @@ class H(BaseHTTPRequestHandler):
                 with LOCK:
                     named = sum(1 for p in PEOPLE.people.values() if p["name"] and not p["isHidden"])
                     hidden = sum(1 for p in PEOPLE.people.values() if p["isHidden"])
-                small = sum(1 for p in q if PEOPLE.counts.get(p["id"], 0) < 3)
-                return self.send(200, {"total": len(q), "named": named, "hidden": hidden, "small": small,
+                small = {n: sum(1 for p in q if PEOPLE.counts.get(p["id"], 0) < n) for n in SMALL}
+                return self.send(200, {"total": len(q), "named": named, "hidden": hidden, "small": small[3], "smallBy": small,
                                        "undo": len(load(UNDO, [])), "next": [PEOPLE.slim(p) for p in q[:5]]})
             if u.path == "/api/named":
                 with LOCK:
@@ -438,7 +439,12 @@ class H(BaseHTTPRequestHandler):
                     s = [x for x in load(SKIPS, []) if x != i] + [i]
                     save(SKIPS, s[-2000:])
             elif u.path == "/api/hide-small":
-                ids = [p["id"] for p in queue(1) if PEOPLE.counts.get(p["id"], 0) < int(b.get("below", 3))]
+                below = b.get("below", 3)
+                if below not in SMALL:
+                    raise BadRequest(f"below must be one of {SMALL}")
+                cand = [p["id"] for p in queue(1) if PEOPLE.counts.get(p["id"], 0) < below]
+                fresh = PEOPLE.count_now(cand)            # someone may have more photos by now: don't hide them
+                ids = [i for i in cand if fresh.get(i, below) < below]
                 if not ids:                               # nothing to hide: don't add an empty undo step
                     return self.send(200, {"ok": True, "hidden": 0})
                 return self.send(200, {"ok": True, "hidden": len(act_hide(ids, True))})
