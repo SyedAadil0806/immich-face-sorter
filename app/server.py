@@ -308,6 +308,12 @@ class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"                 # keep-alive: a card loads ~8 images, saves a handshake for each
     timeout = 60                                  # ... and idle connections don't hold a thread forever
 
+    def handle(self):
+        try:
+            super().handle()
+        except ConnectionError:                   # browser dropped an idle keep-alive connection: nothing to log
+            pass
+
     def send(self, code, data, ctype="application/json", cache=None):
         body = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False).encode()
         try:

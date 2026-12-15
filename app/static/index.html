@@ -361,9 +361,10 @@ $('#setupSave').onclick = async () => {
 
 // keyboard (for desktop)
 document.addEventListener('keydown', e => {
-  if (document.querySelector('.sheet.open')) return;
+  if (document.querySelector('.sheet.open') || e.repeat) return;   // a held key must not sort card after card
+  if ((e.ctrlKey || e.metaKey) && e.key === 'z') return $('#undoBtn').click();
+  if (document.querySelector('.tab.on').dataset.tab !== 'sort') return;   // no hidden card to act on in Rejected
   if (e.key === 'ArrowLeft') decide('no'); if (e.key === 'ArrowRight') decide('yes'); if (e.key === 'ArrowUp') decide('skip');
-  if ((e.ctrlKey || e.metaKey) && e.key === 'z') $('#undoBtn').click();
 });
 start().catch(e => toast('⚠️ ' + e.message));
 </script>
