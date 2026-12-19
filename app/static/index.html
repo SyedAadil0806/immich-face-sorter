@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no, interactive-widget=resizes-content">
 <meta name="theme-color" content="#111318">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="icon.svg">
@@ -43,7 +43,7 @@
   /* sheets */
   .sheet { position:fixed; inset:0; background:rgba(0,0,0,.55); display:none; align-items:flex-end; z-index:20; }
   .sheet.open { display:flex; }
-  .panel { width:100%; max-height:88%; background:var(--card); border-radius:20px 20px 0 0; padding:16px 16px calc(16px + env(safe-area-inset-bottom)); display:flex; flex-direction:column; gap:10px; }
+  .panel { width:100%; max-height:88%; background:var(--card); border-radius:20px 20px 0 0; padding:16px 16px calc(16px + env(safe-area-inset-bottom)); display:flex; flex-direction:column; gap:10px; overflow:auto; }
   .panel h2 { margin:0; font-size:18px; display:flex; align-items:center; gap:10px; }
   .panel h2 img { width:44px; height:44px; border-radius:50%; object-fit:cover; }
   input[type=text], input[type=date], textarea { width:100%; padding:12px 14px; border-radius:12px; border:1px solid var(--line); background:var(--bg); color:var(--text); font-size:17px; }
@@ -356,6 +356,15 @@ document.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && e.key === 'z') $('#undoBtn').click();
 });
 start().catch(e => toast('⚠️ ' + e.message));
+// Chrome on Android can leave the page scrolled after the keyboard closes, which cuts off the
+// bottom of an open sheet (the Save button). Scroll back when the visible area grows again.
+if (window.visualViewport) {
+  let vvh = visualViewport.height;
+  visualViewport.addEventListener('resize', () => {
+    if (visualViewport.height > vvh + 100) window.scrollTo(0, 0);
+    vvh = visualViewport.height;
+  });
+}
 </script>
 </body>
 </html>
